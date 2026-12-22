@@ -22,7 +22,9 @@ env:
 jobs:
   build:
     name: Build i686 PE DLLs
-    runs-on: ubuntu-24.04
+    # Ubuntu 24.04's MinGW linker relocates TLS offsets, so its DLLs crash when
+    # they are not loaded at their preferred base. Homebrew's linker does not.
+    runs-on: macos-15
 
     steps:
       - name: Check out source
@@ -30,8 +32,8 @@ jobs:
 
       - name: Install MinGW cross-toolchain
         run: |
-          sudo apt-get update
-          sudo apt-get install -y --no-install-recommends mingw-w64
+          brew install mingw-w64
+          i686-w64-mingw32-ld --version
 
       - name: Install Rust toolchains
         run: |
@@ -63,12 +65,18 @@ jobs:
 
           # Both shells deliberately export stdcall aliases for their primary
           # texture-memory entry point. This catches linker/.def regressions.
-          i686-w64-mingw32-objdump -p dist/glide2x.dll | grep -q '_grTexCalcMemRequired@16'
-          i686-w64-mingw32-objdump -p dist/glide3x.dll | grep -q 'grTexCalcMemRequired'
+          # Dump to files: under pipefail, `grep -q` closing the pipe early would
+          # fail the step with objdump's SIGPIPE.
+          i686-w64-mingw32-objdump -p dist/glide2x.dll > glide2x-headers.txt
+          i686-w64-mingw32-objdump -p dist/glide3x.dll > glide3x-headers.txt
+          grep -q '_grTexCalcMemRequired@16' glide2x-headers.txt
+          grep -q 'grTexCalcMemRequired' glide3x-headers.txt
+
+          python3 .github/scripts/check_pe_relocs.py dist/glide2x.dll dist/glide3x.dll
 
           (
             cd dist
-            sha256sum glide2x.dll glide3x.dll | tee SHA256SUMS
+            shasum -a 256 glide2x.dll glide3x.dll | tee SHA256SUMS
           )
 
       - name: Upload workflow artifact
