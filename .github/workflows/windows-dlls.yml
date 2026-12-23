@@ -91,20 +91,6 @@ jobs:
             sha256sum glide2x.dll glide3x.dll | tee SHA256SUMS
           )
 
-      # TEMPORARY: the smoke test must reject the known-bad v0.1.0 DLLs.
-      - name: Check the smoke test against v0.1.0
-        env:
-          GH_TOKEN: ${{ github.token }}
-        run: |
-          gh release download v0.1.0 -R "$GITHUB_REPOSITORY" -D old
-          for v in 2 3; do
-            if python .github/scripts/smoke_test_dll.py old/glide${v}x.dll crates/glide${v}x/glide${v}x.def; then
-              echo "glide${v}x: v0.1.0 NOT rejected"
-            else
-              echo "glide${v}x: v0.1.0 rejected"
-            fi
-          done
-
       - name: Upload workflow artifact
         uses: actions/upload-artifact@v4
         with:
