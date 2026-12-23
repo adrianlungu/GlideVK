@@ -98,7 +98,7 @@ installed because `build-std` does not provide Rust's Windows startup objects.
 ### GitHub Actions DLL artifacts and releases
 
 The [Windows DLLs workflow](.github/workflows/windows-dlls.yml) runs the native
-tests and Clippy on Windows and builds both shipping PE32 DLLs with Microsoft's
+tests and Clippy on Linux and Windows and builds both shipping PE32 DLLs with Microsoft's
 linker (`i686-pc-windows-msvc`), so it needs neither MinGW nor nightly Rust. It
 then checks their relocations and exports, loads them into a 32-bit process away
 from their preferred base, and uploads:

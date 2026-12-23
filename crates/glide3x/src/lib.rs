@@ -1176,6 +1176,7 @@ mod tests {
     static CONTEXT_TEST_LOCK: Mutex<()> = Mutex::new(());
 
     #[test]
+    #[cfg_attr(windows, ignore = "grSstWinOpen needs a window and a Vulkan driver")]
     fn context_lifecycle_and_state_routing() {
         let _guard = CONTEXT_TEST_LOCK.lock().unwrap();
         assert_eq!(grSstWinOpen(0, 0, -1, 0, 0, 2, 1), 1);
@@ -1211,6 +1212,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(windows, ignore = "grSstWinOpen needs a window and a Vulkan driver")]
     fn tex_clamp_mode_toggles_flag() {
         let _guard = CONTEXT_TEST_LOCK.lock().unwrap();
         assert_eq!(grSstWinOpen(0, 0, -1, 0, 0, 2, 1), 1);
