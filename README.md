@@ -98,9 +98,10 @@ installed because `build-std` does not provide Rust's Windows startup objects.
 ### GitHub Actions DLL artifacts and releases
 
 The [Windows DLLs workflow](.github/workflows/windows-dlls.yml) runs the native
-tests and Clippy, cross-builds both shipping PE32 DLLs with the pinned nightly
-`build-std` workaround, verifies that they are i686 DLLs with the expected
-exports, and uploads:
+tests and Clippy on Windows and builds both shipping PE32 DLLs with Microsoft's
+linker (`i686-pc-windows-msvc`), so it needs neither MinGW nor nightly Rust. It
+then checks their relocations and exports, loads them into a 32-bit process away
+from their preferred base, and uploads:
 
 - `glide2x.dll`
 - `glide3x.dll`

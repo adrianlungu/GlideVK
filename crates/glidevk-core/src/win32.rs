@@ -79,6 +79,7 @@ impl DevModeW {
 }
 
 #[cfg(windows)]
+#[link(name = "user32")]
 extern "system" {
     fn GetActiveWindow() -> isize;
     fn IsWindow(hwnd: isize) -> i32;
