@@ -816,6 +816,36 @@ fn perf_draw(tris: u64, ns: u64) {
     }
 }
 
+/// Match Glide's screen-space triangle-area culling before vertices reach the
+/// Vulkan NDC transform. With GR_ORIGIN_UPPER_LEFT, positive signed area is the
+/// top -> lower-right -> lower-left winding.
+fn cull_triangles(mode: i32, tris: &mut Vec<DrawVertex>) {
+    if tris.len() < 3 {
+        return;
+    }
+    let mut kept = Vec::with_capacity(tris.len());
+    for triangle in tris.chunks(3) {
+        if triangle_should_draw(mode, triangle) {
+            kept.extend_from_slice(triangle);
+        }
+    }
+    *tris = kept;
+}
+
+fn triangle_should_draw(mode: i32, triangle: &[DrawVertex]) -> bool {
+    let a = triangle[0].pos;
+    let b = triangle[1].pos;
+    let c = triangle[2].pos;
+    let area = (b[0] - a[0]) * (c[1] - a[1]) - (b[1] - a[1]) * (c[0] - a[0]);
+    if area == 0.0 {
+        false
+    } else if mode == 1 {
+        area >= 0.0
+    } else {
+        mode == 0 || area < 0.0
+    }
+}
+
 /// Count clears and whether they occur after geometry in the same frame.
 fn perf_clear() {
     if !log_enabled() {
@@ -927,6 +957,7 @@ fn submit_fan(verts: &[DrawVertex]) {
             ));
         }
         apply_depth_mode(ctx.state.depth_mode, &mut tris);
+        cull_triangles(ctx.state.cull_mode, &mut tris);
         bind_draw_texture(ctx);
         if let Some(b) = ctx.backend.as_mut() {
             b.set_combine(combine);
@@ -2012,19 +2043,23 @@ pub unsafe extern "system" fn grDrawTriangle(
             shade = shade_desc(&ctx.state);
         }
         apply_depth_mode(ctx.state.depth_mode, &mut tris);
-        bind_draw_texture(ctx);
-        if let Some(bk) = ctx.backend.as_mut() {
-            bk.set_combine(combine);
-            bk.set_blend(blend);
-            bk.set_depth(depth);
-            bk.set_chroma(ce, ck);
-            bk.set_alpha_test(atf, atr);
-            bk.set_clamp(ctx.state.tex_clamp);
-            if let Err(error) = profile_draw_stage("backend_draw", || bk.draw_triangles(&tris)) {
-                draw_error = Some(error);
-            }
-            tex_size = bk.current_tex_size();
+        if !triangle_should_draw(ctx.state.cull_mode, &tris) {
+            return;
         }
+        bind_draw_texture(ctx);
+        let Some(bk) = ctx.backend.as_mut() else {
+            return;
+        };
+        bk.set_combine(combine);
+        bk.set_blend(blend);
+        bk.set_depth(depth);
+        bk.set_chroma(ce, ck);
+        bk.set_alpha_test(atf, atr);
+        bk.set_clamp(ctx.state.tex_clamp);
+        if let Err(error) = profile_draw_stage("backend_draw", || bk.draw_triangles(&tris)) {
+            draw_error = Some(error);
+        }
+        tex_size = bk.current_tex_size();
     });
     if let Some(error) = draw_error {
         log_backend_error("grDrawTriangle", &error, &DRAW_ERROR_LOG_COUNT);
@@ -2209,7 +2244,18 @@ pub extern "system" fn gr_clip_window(minx: u32, miny: u32, maxx: u32, maxy: u32
         }
     });
 }
-stub!("grCullMode", gr_cull_mode(mode: i32));
+#[export_name = "grCullMode"]
+pub extern "system" fn grCullMode(mode: i32) {
+    log_distinct(9 << 40 | mode as u64, &format!("grCullMode mode={mode}"));
+    with_ctx(|ctx| {
+        // Preserve disable for malformed values rather than accidentally
+        // culling every triangle.
+        ctx.state.cull_mode = match mode {
+            1 | 2 => mode,
+            _ => 0,
+        };
+    });
+}
 stub!("grDepthBiasLevel", gr_depth_bias(level: i16));
 stub!("grDrawLine", gr_draw_line(a: *const core::ffi::c_void, b: *const core::ffi::c_void));
 stub!("grErrorSetCallback", gr_error_cb(cb: *const core::ffi::c_void));
@@ -2346,6 +2392,46 @@ mod tests {
             ..info
         };
         assert_eq!(tex_dims(&info8), (8, 8)); // GR_LOD_8 = 5
+    }
+
+    #[test]
+    fn cull_mode_matches_screen_space_winding() {
+        let vertex = |x: f32, y: f32| DrawVertex {
+            pos: [x, y],
+            ..Default::default()
+        };
+        // Raw upper-left screen coordinates. This winding has positive area.
+        let clockwise = vec![
+            vertex(80.0, 120.0),
+            vertex(280.0, 380.0),
+            vertex(40.0, 380.0),
+        ];
+        let counter_clockwise = vec![clockwise[0], clockwise[2], clockwise[1]];
+
+        let mut tris = clockwise.clone();
+        cull_triangles(2, &mut tris); // GR_CULL_POSITIVE
+        assert!(tris.is_empty());
+        let mut tris = counter_clockwise.clone();
+        cull_triangles(2, &mut tris);
+        assert_eq!(tris, counter_clockwise);
+
+        let mut tris = counter_clockwise.clone();
+        cull_triangles(1, &mut tris); // GR_CULL_NEGATIVE
+        assert!(tris.is_empty());
+        let mut tris = clockwise.clone();
+        cull_triangles(1, &mut tris);
+        assert_eq!(tris, clockwise);
+
+        let mut tris = clockwise.clone();
+        cull_triangles(0, &mut tris); // GR_CULL_DISABLE
+        assert_eq!(tris, clockwise);
+
+        // Glide's triangle setup drops zero-area primitives even when culling
+        // is disabled.
+        let degenerate = vec![vertex(0.0, 0.0), vertex(1.0, 1.0), vertex(2.0, 2.0)];
+        let mut tris = degenerate.clone();
+        cull_triangles(0, &mut tris);
+        assert!(tris.is_empty());
     }
 
     #[test]

@@ -82,6 +82,10 @@ pub struct State {
     pub depth_write: bool,
     /// `GR_CMP_*` depth compare (`grDepthBufferFunction`). 7 = ALWAYS.
     pub depth_compare: i32,
+    /// `GrCullMode_t`: 0 disable, 1 negative, 2 positive. Shells use the raw
+    /// screen-space winding because Glide's culling semantics predate Vulkan's
+    /// NDC front-face convention.
+    pub cull_mode: i32,
 
     pub fog_enabled: bool,
     pub chromakey_enabled: bool,
@@ -137,6 +141,7 @@ impl Default for State {
             depth_mode: DepthMode::default(),
             depth_write: false,
             depth_compare: 7, // GR_CMP_ALWAYS
+            cull_mode: 0,     // GR_CULL_DISABLE
             fog_enabled: false,
             chromakey_enabled: false,
             chroma_key: [0.0; 4],

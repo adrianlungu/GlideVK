@@ -89,7 +89,7 @@ const FRAG_SPV: &[u8] = include_bytes!("shaders/combine.frag.spv");
 /// position + normalized RGBA + TMU0 texcoord. `grDraw*` normalizes the game's
 /// vertices (per `grVertexLayout`) into this.
 #[repr(C)]
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, PartialEq)]
 pub struct DrawVertex {
     pub pos: [f32; 2],
     pub color: [f32; 4],
