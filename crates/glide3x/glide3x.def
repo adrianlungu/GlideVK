@@ -3,8 +3,8 @@
 ; The authoritative, undecorated names 3dfx Glide 3.x games import. Glide3 games
 ; import the plain, unmangled names (`grDrawTriangle`, not `_grDrawTriangle@12`),
 ; which Rust emits directly via `#[export_name]`; this .def is a *tracking*
-; manifest of the shipped surface (glide3x has no build.rs feeding it to the
-; linker — cross-check the built DLL with `objdump -p`).
+; manifest of the shipped surface (cross-check the built DLL with `objdump -p`).
+; Only x86 MSVC builds read it: there build.rs exports each name listed here.
 ;
 ; Every entry below now has a body in src/lib.rs. Markers:
 ;   [impl]      real behavior wired to glidevk-core / the Vulkan backend.
