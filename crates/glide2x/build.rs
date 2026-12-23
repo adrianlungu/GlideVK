@@ -13,21 +13,20 @@ fn main() {
         println!("cargo:rustc-cdylib-link-arg={def}");
         return;
     }
-    // link.exe accepts a single .def and rustc already passes its own, so add
-    // the missing names one by one. On x86 rustc exports only the decorated
-    // name, which is the symbol itself; elsewhere only the plain one.
+    // link.exe accepts a single .def and rustc already passes its own, so
+    // export both names one by one. Listing only the name rustc leaves out
+    // would not do: link.exe then drops rustc's export of the same symbol.
     let x86 = var("CARGO_CFG_TARGET_ARCH") == "x86";
     let text = std::fs::read_to_string(&def).expect("read glide2x.def");
     for line in text.lines() {
         let line = line.split(';').next().unwrap_or_default();
         if let Some((decorated, plain)) = line.split_once('=') {
             let (decorated, plain) = (decorated.trim(), plain.trim());
-            let (name, symbol) = if x86 {
-                (plain, decorated)
-            } else {
-                (decorated, plain)
-            };
-            println!("cargo:rustc-cdylib-link-arg=/EXPORT:{name}={symbol}");
+            // Only x86 decorates the symbol itself.
+            let symbol = if x86 { decorated } else { plain };
+            for name in [decorated, plain] {
+                println!("cargo:rustc-cdylib-link-arg=/EXPORT:{name}={symbol}");
+            }
         }
     }
 }
