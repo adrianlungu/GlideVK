@@ -1,0 +1,16 @@
+LIBRARY MSS32.dll
+EXPORTS
+  AIL_startup@0 == _AIL_startup@0
+  AIL_shutdown@0 == _AIL_shutdown@0
+  AIL_waveOutOpen@16 == _AIL_waveOutOpen@16
+  AIL_waveOutClose@4 == _AIL_waveOutClose@4
+  AIL_allocate_sample_handle@4 == _AIL_allocate_sample_handle@4
+  AIL_release_sample_handle@4 == _AIL_release_sample_handle@4
+  AIL_init_sample@4 == _AIL_init_sample@4
+  AIL_set_sample_file@12 == _AIL_set_sample_file@12
+  AIL_set_sample_volume@8 == _AIL_set_sample_volume@8
+  AIL_set_sample_pan@8 == _AIL_set_sample_pan@8
+  AIL_start_sample@4 == _AIL_start_sample@4
+  AIL_end_sample@4 == _AIL_end_sample@4
+  AIL_sample_status@4 == _AIL_sample_status@4
+  AIL_set_digital_master_volume@8 == _AIL_set_digital_master_volume@8

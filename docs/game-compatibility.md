@@ -338,6 +338,26 @@ overlap in game-managed TMU address space. A 1600×1200 run reached roughly
 crash in the game renderer; the corrected accounting is the next isolated
 change to test against that path.
 
+## Metal Fatigue — random crashes on Apple silicon
+
+The game could crash at any time with a read of `0000007C` (or another small
+address) at `GlideRendEng.dll+0xfe3d`. It draws a particle slot that was never
+used, because `age < lifetime` came out true for 30 and 29.
+
+The fault is in Rosetta 2: a signal that lands inside an x87 compare can flip
+its result, even with an empty handler (`examples/x87_signal.c`, no Wine). Wine
+suspends threads with a signal, and Miles suspends the main thread each time it
+mixes. Every Wine engine tested has it: 11.0, 11.15, 11.21 and Sikarugir 10.
+
+`crates/glide2x/src/metal_fatigue.rs` makes Miles take a lock instead, and
+catches that one read if it still happens. It acts only on the exact files the
+game ships and only under Wine on macOS. `GLIDEVK_ROSETTA_FIX=0` turns it off;
+`glidevk.log` says whether it is on.
+
+`examples/wine_metal_fatigue.c` checks it against the game's own `MSS32.DLL` and
+`GlideRendEng.dll`: 1,674 wrong compares in 15 s and then the crash without it,
+none in 30 s with it.
+
 ## Launch notes
 - Deus Ex: `examples/deusex_glidevk.sh install` then `run` (direct launch in
   the prefix; the Wine virtual desktop it used to need is gone). Set

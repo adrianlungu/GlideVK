@@ -16,6 +16,8 @@
 
 use std::sync::Mutex;
 
+mod metal_fatigue;
+
 use glidevk_core::state::DepthMode;
 use glidevk_core::types::*;
 use glidevk_core::vk::{BlendConfig, CombineParams, DepthConfig, DrawVertex};
@@ -1049,6 +1051,7 @@ pub extern "system" fn grSstWinOpen(
     _num_aux_buffers: i32,
 ) -> FxBool {
     COLOR_FORMAT.store(_color_format, Ordering::Relaxed);
+    metal_fatigue::install();
     let requested_hwnd = hwnd;
     #[cfg(windows)]
     let (hwnd, w, h, hinstance) = {
