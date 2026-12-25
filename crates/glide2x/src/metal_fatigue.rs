@@ -1,4 +1,7 @@
-//! Keeps Metal Fatigue from crashing at random on Apple silicon Macs.
+//! Fixes for Metal Fatigue under Wine on macOS: random crashes on Apple
+//! silicon, and a window that can't be moved.
+//!
+//! # Crashes
 //!
 //! The game's sound library, Miles (`MSS32.DLL`), suspends the main thread
 //! while it mixes. Wine suspends a thread with a signal, and Rosetta 2 can lose
@@ -14,6 +17,15 @@
 //! Both change import tables or handle an exception in memory only, for the
 //! exact files the game ships, and only under Wine on macOS.
 //! `GLIDEVK_ROSETTA_FIX=0` turns them off.
+//!
+//! # Window
+//!
+//! The game takes the mouse for itself through DirectInput, and takes it back
+//! the moment it has focus. Wine then keeps the pointer inside the picture, and
+//! its Mac driver locks the window in place meanwhile. So the title bar can't
+//! be reached, and a click on it from another app locks the window before it
+//! moves. With `GLIDEVK_WINDOWED=1` the game only gets the mouse once the
+//! pointer rests on the picture ([`Hover`]).
 #![cfg_attr(not(all(windows, target_arch = "x86")), allow(dead_code))]
 
 /// Identifies one build of a PE file by its header.
@@ -41,6 +53,42 @@ const NEXT_PARTICLE_RVA: usize = 0x1_0025;
 const NEXT_PARTICLE: [u8; 10] = [0x8b, 0x44, 0x24, 0x14, 0x8b, 0x11, 0x40, 0x83, 0xc5, 0x38];
 /// Where the loop keeps the particle system, from `esp`.
 const PARTICLE_SYSTEM_SLOT: usize = 0x18;
+
+const GAME: Build = Build {
+    timestamp: 0x38f2_53ba,
+    image_size: 0x17_c000,
+};
+/// The game's pointer to its input object, and the DirectInput mouse in there.
+const INPUT_RVA: usize = 0x12_0b24;
+const INPUT_MOUSE: usize = 8;
+
+/// How long the pointer has to rest on the picture before the game gets the
+/// mouse. Wine reports a dragged window's position late, so for a moment the
+/// pointer can seem to be on the picture while it still holds the title bar.
+const HOVER_MS: u32 = 150;
+
+/// Tracks since when the pointer has been on the picture.
+struct Hover {
+    since: Option<((i32, i32), u32)>,
+}
+
+impl Hover {
+    /// `picture` is the picture's position on screen while the pointer is on
+    /// it. True once neither has changed for [`HOVER_MS`].
+    fn rests(&mut self, picture: Option<(i32, i32)>, now: u32) -> bool {
+        let Some(picture) = picture else {
+            self.since = None;
+            return false;
+        };
+        match self.since {
+            Some((at, since)) if at == picture => now.wrapping_sub(since) >= HOVER_MS,
+            _ => {
+                self.since = Some((picture, now));
+                false
+            }
+        }
+    }
+}
 
 fn u32_at(image: &[u8], offset: usize) -> Option<u32> {
     let bytes = image.get(offset..offset.checked_add(4)?)?;
@@ -92,7 +140,7 @@ fn import_slots(image: &[u8], target: u32) -> Vec<usize> {
 }
 
 #[cfg(all(windows, target_arch = "x86"))]
-pub use imp::install;
+pub use imp::{install, share_mouse};
 
 /// Nothing to do elsewhere: the game is a 32-bit Windows program.
 #[cfg(not(all(windows, target_arch = "x86")))]
@@ -105,8 +153,8 @@ mod imp {
     use crate::glidevk_log;
     use core::cell::UnsafeCell;
     use core::ffi::{c_char, c_void, CStr};
-    use std::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering};
-    use std::sync::Once;
+    use std::sync::atomic::{AtomicBool, AtomicIsize, AtomicU32, AtomicUsize, Ordering};
+    use std::sync::{Mutex, Once};
 
     #[link(name = "kernel32")]
     extern "system" {
@@ -126,6 +174,13 @@ mod imp {
             first: u32,
             handler: unsafe extern "system" fn(*mut ExceptionPointers) -> i32,
         ) -> usize;
+    }
+
+    #[link(name = "user32")]
+    extern "system" {
+        fn GetCursorPos(point: *mut [i32; 2]) -> i32;
+        fn GetClientRect(hwnd: isize, rect: *mut [i32; 4]) -> i32;
+        fn ClientToScreen(hwnd: isize, point: *mut [i32; 2]) -> i32;
     }
 
     /// `CRITICAL_SECTION`, 24 bytes on 32-bit Windows.
@@ -423,6 +478,82 @@ mod imp {
             ));
         });
     }
+
+    /// Methods of `IDirectInputDevice8A`, which is what Wine hands out for
+    /// every version of the interface.
+    const DEVICE_METHODS: usize = 32;
+    const ACQUIRE: usize = 7;
+    /// What `Acquire` returns while another program has the focus. The game
+    /// tries again on its next frame.
+    const DIERR_OTHERAPPHASPRIO: i32 = 0x8007_0005_u32 as i32;
+
+    /// The mouse's own method table: Wine's, with `Acquire` replaced.
+    static MOUSE_METHODS: [AtomicUsize; DEVICE_METHODS] =
+        [const { AtomicUsize::new(0) }; DEVICE_METHODS];
+    static WINE_ACQUIRE: AtomicUsize = AtomicUsize::new(0);
+    static WINDOW: AtomicIsize = AtomicIsize::new(0);
+    static HOVER: Mutex<Hover> = Mutex::new(Hover { since: None });
+
+    /// Where the window's picture is on screen, if the pointer is on it.
+    unsafe fn picture_under_pointer(hwnd: isize) -> Option<(i32, i32)> {
+        let (mut pointer, mut origin, mut client) = ([0; 2], [0; 2], [0; 4]);
+        if GetCursorPos(&mut pointer) == 0
+            || GetClientRect(hwnd, &mut client) == 0
+            || ClientToScreen(hwnd, &mut origin) == 0
+        {
+            return None;
+        }
+        let (x, y) = (pointer[0] - origin[0], pointer[1] - origin[1]);
+        ((0..client[2]).contains(&x) && (0..client[3]).contains(&y))
+            .then_some((origin[0], origin[1]))
+    }
+
+    unsafe extern "system" fn acquire_mouse(device: *mut usize) -> i32 {
+        let picture = picture_under_pointer(WINDOW.load(Ordering::Relaxed));
+        let rests = HOVER
+            .lock()
+            .is_ok_and(|mut hover| hover.rests(picture, GetTickCount()));
+        if !rests {
+            return DIERR_OTHERAPPHASPRIO;
+        }
+        let acquire: unsafe extern "system" fn(*mut usize) -> i32 =
+            core::mem::transmute(WINE_ACQUIRE.load(Ordering::Relaxed));
+        acquire(device)
+    }
+
+    /// Leave the mouse to the player while the pointer is off the picture, so
+    /// they can move the window. For windowed mode only, each time the game
+    /// opens Glide on `hwnd`.
+    pub fn share_mouse(hwnd: isize) {
+        WINDOW.store(hwnd, Ordering::Relaxed);
+        static ONCE: Once = Once::new();
+        // SAFETY: the addresses are those of the one build this accepts, whose
+        // input object lives as long as the game. Glide is opened on the
+        // thread that uses the mouse, so nothing calls it meanwhile.
+        ONCE.call_once(|| unsafe {
+            let game = GetModuleHandleA(core::ptr::null());
+            if build_of(image(game)) != Some(GAME) || !on_macos() {
+                return;
+            }
+            let input = *((game + INPUT_RVA) as *const usize);
+            let mouse = match input {
+                0 => core::ptr::null_mut(),
+                input => *((input + INPUT_MOUSE) as *const *mut usize),
+            };
+            if mouse.is_null() {
+                glidevk_log("Metal Fatigue: no mouse to share");
+                return;
+            }
+            let methods = *mouse as *const usize;
+            for (index, slot) in MOUSE_METHODS.iter().enumerate() {
+                slot.store(*methods.add(index), Ordering::Relaxed);
+            }
+            WINE_ACQUIRE.store(*methods.add(ACQUIRE), Ordering::Relaxed);
+            MOUSE_METHODS[ACQUIRE].store(acquire_mouse as *const () as usize, Ordering::Relaxed);
+            *mouse = MOUSE_METHODS.as_ptr() as usize;
+            glidevk_log("Metal Fatigue: the game takes the mouse only over its picture");
+        });
+    }
 }
 
 #[cfg(test)]
@@ -450,6 +581,23 @@ mod tests {
         put(0x360, 0x3333);
         put(0x364, 0x2222);
         image
+    }
+
+    #[test]
+    fn the_mouse_is_free_until_the_pointer_rests_on_the_picture() {
+        let mut hover = Hover { since: None };
+        let start = u32::MAX - 100; // the tick count wraps
+        let after = |ms: u32| start.wrapping_add(ms);
+        assert!(!hover.rests(None, after(0)));
+        assert!(!hover.rests(Some((10, 40)), after(10)));
+        assert!(!hover.rests(Some((10, 40)), after(9 + HOVER_MS)));
+        assert!(hover.rests(Some((10, 40)), after(10 + HOVER_MS)));
+        // A window that moves is being dragged.
+        assert!(!hover.rests(Some((11, 40)), after(500)));
+        assert!(hover.rests(Some((11, 40)), after(500 + HOVER_MS)));
+        // Leaving the picture starts over.
+        assert!(!hover.rests(None, after(1000)));
+        assert!(!hover.rests(Some((11, 40)), after(1001)));
     }
 
     #[test]

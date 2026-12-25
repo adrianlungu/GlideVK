@@ -358,6 +358,21 @@ game ships and only under Wine on macOS. `GLIDEVK_ROSETTA_FIX=0` turns it off;
 `GlideRendEng.dll`: 1,674 wrong compares in 15 s and then the crash without it,
 none in 30 s with it.
 
+## Metal Fatigue — a window that can't be moved
+
+The game takes the mouse exclusively through DirectInput and takes it back as
+soon as it has focus. Wine then confines the pointer to the picture, and its Mac
+driver locks windows in place while the pointer is confined
+(`CursorClippingLocksWindows`). Turning that setting off is not enough: the
+pointer still can't stay on the title bar.
+
+With `GLIDEVK_WINDOWED=1`, `share_mouse` in `crates/glide2x/src/metal_fatigue.rs`
+refuses the game the mouse until the pointer has rested on the picture for
+150 ms. To move the window, switch to another app, then drag the title bar.
+
+`examples/wine_metal_fatigue_mouse.c` checks this without a display. It can't
+check the drag itself, which macOS does.
+
 ## Launch notes
 - Deus Ex: `examples/deusex_glidevk.sh install` then `run` (direct launch in
   the prefix; the Wine virtual desktop it used to need is gone). Set

@@ -1085,6 +1085,10 @@ pub extern "system" fn grSstWinOpen(
         // Window style changes can synchronously dispatch window messages; do
         // them before taking CONTEXT so a game callback cannot deadlock it.
         enter_display_mode(hwnd, w, h);
+        #[cfg(target_arch = "x86")]
+        if windowed() {
+            metal_fatigue::share_mouse(hwnd as isize);
+        }
     }
     let mut guard = match CONTEXT.lock() {
         Ok(g) => g,
