@@ -237,7 +237,8 @@ pub extern "system" fn grBufferClear(color: u32, alpha: u8, depth: u32) {
             if backend
                 .clear_masked(
                     [r, g, b, a],
-                    depth,
+                    // As linear as the vertices' z, see `read_vertex`.
+                    DepthMode::ZBuffer.clear_depth(depth),
                     ctx.state.color_mask_rgb,
                     ctx.state.color_mask_alpha,
                     ctx.state.depth_write,
@@ -472,8 +473,9 @@ unsafe fn read_vertex(base: *const u8, l: &VertexLayout) -> DrawVertex {
         .st0
         .map(|o| [read_f32(base, o), read_f32(base, o + 4)])
         .unwrap_or([0.0, 0.0]);
-    // TODO: real Glide Z is 1/w or a device-range value; passed through in 0..1.
-    let depth = l.z.map(|o| read_f32(base, o)).unwrap_or(0.0);
+    // TODO: real Glide Z is 1/w or a device-range value; taken as 0..1 with 0
+    // nearest, which the depth buffer stores reversed.
+    let depth = 1.0 - l.z.map(|o| read_f32(base, o)).unwrap_or(0.0);
     DrawVertex {
         pos,
         color,

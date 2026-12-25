@@ -19,6 +19,7 @@
 //! Reference semantics come from the open 3dfx Glide SDK (SPDX: `Glide`).
 
 pub mod lfb;
+pub mod magnify;
 pub mod pipeline;
 pub mod state;
 pub mod texture;

@@ -41,27 +41,48 @@ pub enum DepthMode {
 /// Z-buffer likewise spans `ooz` in 0..65535.
 pub const GLIDE_DEPTH_RANGE: f32 = 65535.0;
 
+/// The depth buffer is reversed: 1 is nearest and `FARTHEST` is 0, and the
+/// `GR_CMP_*` comparisons are mirrored to match.
+pub const FARTHEST: f32 = 0.0;
+
+/// Brings `1/w` into the depth range, down to w = 1/65536. A power of two
+/// loses no precision.
+const OOW_SCALE: f32 = 1.0 / 65536.0;
+
 impl DepthMode {
-    /// Normalised [0,1] depth for a vertex, smaller = nearer (so `GR_CMP_LESS`
-    /// / `LEQUAL` keep their Glide meaning).
+    /// Depth-buffer value for a vertex, larger = nearer.
     ///
-    /// * W-buffer: from `oow = 1/w` — `w / 65535`. Games like Unreal never set
-    ///   `ooz`, so using it here would put everything at the same depth and let
-    ///   later draws overwrite nearer ones (Deus Ex's Ion Storm glow covering
-    ///   its text). A non-positive or non-finite `oow` is treated as farthest.
+    /// * W-buffer: a multiple of `oow = 1/w`. Unlike w itself, 1/w is linear in
+    ///   screen space, so interpolating it between vertices is exact however
+    ///   large the triangle is. Games like Unreal never set `ooz`, so using it here would put everything at the same depth and let later
+    ///   draws overwrite nearer ones (Deus Ex's Ion Storm glow covering its
+    ///   text). A non-positive or non-finite `oow` is treated as farthest.
     /// * Z-buffer: from `ooz` (65535/z, larger = nearer).
     /// * Disabled: farthest; the test is off anyway.
     pub fn vertex_depth(self, ooz: f32, oow: f32) -> f32 {
         match self {
             DepthMode::WBuffer => {
                 if oow.is_finite() && oow > 0.0 {
-                    ((1.0 / oow) / GLIDE_DEPTH_RANGE).clamp(0.0, 1.0)
+                    (oow * OOW_SCALE).min(1.0)
                 } else {
-                    1.0
+                    FARTHEST
                 }
             }
-            DepthMode::ZBuffer => (1.0 - ooz / GLIDE_DEPTH_RANGE).clamp(0.0, 1.0),
-            DepthMode::Disable => 1.0,
+            DepthMode::ZBuffer => (ooz / GLIDE_DEPTH_RANGE).clamp(0.0, 1.0),
+            DepthMode::Disable => FARTHEST,
+        }
+    }
+
+    /// Depth-buffer value for a `grBufferClear` depth, 0 = nearest and 65535 =
+    /// farthest.
+    pub fn clear_depth(self, depth: u32) -> f32 {
+        let depth = depth.min(65535) as f32;
+        if depth >= GLIDE_DEPTH_RANGE {
+            FARTHEST
+        } else if self == DepthMode::WBuffer {
+            (OOW_SCALE / depth).min(1.0)
+        } else {
+            1.0 - depth / GLIDE_DEPTH_RANGE
         }
     }
 }
@@ -205,15 +226,35 @@ mod tests {
     use super::*;
 
     #[test]
-    fn wbuffer_depth_comes_from_oow_and_nearer_is_smaller() {
+    fn wbuffer_depth_comes_from_oow_and_nearer_is_larger() {
         let m = DepthMode::WBuffer;
         let near = m.vertex_depth(0.0, 1.0 / 100.0); // w = 100
         let far = m.vertex_depth(0.0, 1.0 / 1000.0); // w = 1000
-        assert!(near < far);
-        assert_eq!(m.vertex_depth(0.0, 0.0), 1.0); // unset -> farthest
-        assert_eq!(m.vertex_depth(0.0, f32::NAN), 1.0);
+        assert!(near > far);
+        assert_eq!(m.vertex_depth(0.0, 0.0), FARTHEST); // unset -> farthest
+        assert_eq!(m.vertex_depth(0.0, f32::NAN), FARTHEST);
         // Z-buffer uses ooz, larger = nearer.
         let z = DepthMode::ZBuffer;
-        assert!(z.vertex_depth(60000.0, 0.0) < z.vertex_depth(100.0, 0.0));
+        assert!(z.vertex_depth(60000.0, 0.0) > z.vertex_depth(100.0, 0.0));
+    }
+
+    /// Halfway across the screen between w = 100 and w = 300, a flat surface is
+    /// at w = 150, not 200.
+    #[test]
+    fn wbuffer_depth_is_exact_between_vertices() {
+        let m = DepthMode::WBuffer;
+        let middle = (m.vertex_depth(0.0, 1.0 / 100.0) + m.vertex_depth(0.0, 1.0 / 300.0)) / 2.0;
+        let exact = m.vertex_depth(0.0, 1.0 / 150.0);
+        assert!((middle - exact).abs() <= exact * 1e-6);
+    }
+
+    #[test]
+    fn clearing_agrees_with_vertices() {
+        for mode in [DepthMode::Disable, DepthMode::ZBuffer, DepthMode::WBuffer] {
+            assert_eq!(mode.clear_depth(65535), FARTHEST);
+            assert_eq!(mode.clear_depth(0), 1.0);
+        }
+        let m = DepthMode::WBuffer;
+        assert_eq!(m.clear_depth(1024), m.vertex_depth(0.0, 1.0 / 1024.0));
     }
 }

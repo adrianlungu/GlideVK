@@ -206,11 +206,11 @@ are nearer. Every draw of ours had depth 1.0: depth came from the vertex `ooz`
 field, which Unreal never sets, while the game runs
 `grDepthBufferMode(GR_DEPTHBUFFER_WBUFFER)`, where depth is `w = 1/oow`.
 `DepthMode::vertex_depth` (core) now derives depth from `oow` in W-buffer
-mode (`w / 65535`, nearer = smaller) and from `ooz` in Z-buffer mode;
-`examples/wine_wbuffer.c` confirms against nGlide that the nearer quad wins
-regardless of draw order, and that a later draw wins with depth off. W is
-interpolated per vertex for now (exact for small primitives); moving it to
-the fragment shader is the follow-up if large walls show sorting errors.
+mode and from `ooz` in Z-buffer mode; `examples/wine_wbuffer.c` confirms
+against nGlide that the nearer quad wins regardless of draw order, and that a
+later draw wins with depth off. The depth buffer is reversed (1 is nearest) and
+holds a multiple of `1/w`, which is linear in screen space, so it is exact
+between the vertices of any triangle.
 
 **In-game objects untextured, and 14-40 fps — the descriptor pool ran dry.**
 Loading a save showed the world textured but many surfaces flat-shaded (they
@@ -357,6 +357,25 @@ game ships and only under Wine on macOS. `GLIDEVK_ROSETTA_FIX=0` turns it off;
 `examples/wine_metal_fatigue.c` checks it against the game's own `MSS32.DLL` and
 `GlideRendEng.dll`: 1,674 wrong compares in 15 s and then the crash without it,
 none in 30 s with it.
+
+When the game's options change, it unloads `GlideRendEng.dll`, and with it
+`glide2x.dll`, and loads both again. GlideVK stays loaded once its hooks are in,
+and looks up each new renderer.
+
+## Metal Fatigue — missing shadows and lines
+
+Shadows vanished while something was built or moved. The game leaves the chroma
+key on, and draws shadows without a texture. GlideVK compared the key with the
+texture that was bound last, and dropped the shadow if its corner was black.
+Glide compares it with the "other" colour of the combine unit, so the key now
+only applies when that is the texture (`CombineParams::keys_texture`).
+
+`grDrawLine` did nothing. The game draws the box around a selection with it, and
+the outline of the view on the map.
+
+`glidevkText(1)` is for programs that know a game: textures that arrive until
+`glidevkText(0)` and hold white letters are magnified with clean edges
+(`magnify.rs`).
 
 ## Metal Fatigue — a window that can't be moved
 

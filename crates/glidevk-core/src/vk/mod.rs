@@ -115,6 +115,30 @@ impl Default for DrawVertex {
     }
 }
 
+/// A line as two triangles, `width` logical pixels wide. It covers the pixels
+/// at both ends, so that the sides of a rectangle meet.
+pub fn line_triangles(a: DrawVertex, b: DrawVertex, width: f32) -> [DrawVertex; 6] {
+    let (dx, dy) = (b.pos[0] - a.pos[0], b.pos[1] - a.pos[1]);
+    let length = dx.hypot(dy);
+    let half = width / 2.0;
+    // Along the line; a line without length is a dot.
+    let (x, y) = if length > 0.0 {
+        (dx / length * half, dy / length * half)
+    } else {
+        (half, 0.0)
+    };
+    let corner = |v: DrawVertex, along: f32, across: f32| DrawVertex {
+        pos: [
+            v.pos[0] + x * along - y * across,
+            v.pos[1] + y * along + x * across,
+        ],
+        ..v
+    };
+    let (a0, a1) = (corner(a, -1.0, -1.0), corner(a, -1.0, 1.0));
+    let (b0, b1) = (corner(b, 1.0, -1.0), corner(b, 1.0, 1.0));
+    [a0, b0, a1, a1, b0, b1]
+}
+
 const VERTEX_STRIDE: u64 = std::mem::size_of::<DrawVertex>() as u64; // 40
 /// Per-frame vertex-buffer capacity (~29k verts). Draws beyond this are dropped
 /// rather than reallocating mid-frame (revisit in P4).
@@ -169,6 +193,15 @@ impl CombineParams {
             const_color: s.constant_color,
             alpha_it_lighting: s.alpha_it_lighting as i32,
         }
+    }
+
+    /// Whether the chroma key applies to the texture. Glide compares it with
+    /// the "other" colour of the combine unit, and the shader only knows how to
+    /// compare it with the texture. A draw without a texture must not depend on
+    /// the one that happens to be bound: Metal Fatigue leaves the key on for
+    /// its shadows, which vanished whenever that texture had a black corner.
+    fn keys_texture(&self) -> bool {
+        self.color[3] == crate::types::CombineOther::Texture as i32
     }
 }
 
@@ -315,6 +348,8 @@ struct GpuTexture {
     descriptor_clamp: vk::DescriptorSet,
     width: u32,
     height: u32,
+    /// Pixels per texel along each axis, more than 1 for magnified text.
+    detail: u32,
     /// Frame this texture was last bound or drawn. A re-upload may only overwrite
     /// the image in place when it was not used in the frame being recorded;
     /// the upload's barriers order it after earlier frames.
@@ -501,6 +536,8 @@ pub struct Backend {
     /// Live grTexClampMode: true = CLAMP, false = REPEAT (wrap).
     clamp_mode: bool,
     current_tex_size: [f32; 2],
+    /// Textures arriving now are text, see `set_text`.
+    text: bool,
 
     // Per-draw state pushed / baked at draw time.
     combine: CombineParams,
@@ -858,6 +895,7 @@ impl Backend {
             current_desc_clamp: default_texture_desc_clamp,
             clamp_mode: false,
             current_tex_size: [1.0, 1.0],
+            text: false,
             combine: CombineParams::default(),
             blend: BlendConfig::default(),
             depth_cfg: DepthConfig::default(),
@@ -938,6 +976,17 @@ impl Backend {
         self.current_tex_size
     }
 
+    /// Width in logical pixels of a line that is one logical pixel wide, but
+    /// never so thin that it falls between the pixels of a small window.
+    pub fn line_width(&self) -> f32 {
+        let logical = self.logical_size();
+        self.swapchain.as_ref().map_or(1.0, |sc| {
+            let x = logical.0 as f32 / sc.extent.width.max(1) as f32;
+            let y = logical.1 as f32 / sc.extent.height.max(1) as f32;
+            x.max(y).max(1.0)
+        })
+    }
+
     /// Set the color the next frame's render pass clears to (`grBufferClear`).
     pub fn set_clear_color(&mut self, color: [f32; 4]) {
         self.pending_clear = color;
@@ -947,7 +996,7 @@ impl Backend {
     pub fn clear_masked(
         &mut self,
         color: [f32; 4],
-        depth: u32,
+        depth: f32,
         rgb_write: bool,
         alpha_write: bool,
         depth_write: bool,
@@ -986,10 +1035,7 @@ impl Backend {
                 aspect_mask: vk::ImageAspectFlags::DEPTH,
                 color_attachment: 0,
                 clear_value: vk::ClearValue {
-                    depth_stencil: vk::ClearDepthStencilValue {
-                        depth: depth.min(65535) as f32 / 65535.0,
-                        stencil: 0,
-                    },
+                    depth_stencil: vk::ClearDepthStencilValue { depth, stencil: 0 },
                 },
             });
         }
@@ -1261,6 +1307,41 @@ impl Backend {
         height: u32,
         rgba: &[u8],
     ) -> Result<(), Error> {
+        use crate::magnify;
+        let magnified = self
+            .text
+            .then(|| magnify::text(width, height, rgba))
+            .flatten();
+        let detail = match &magnified {
+            Some(_) => magnify::FACTOR,
+            None => 1,
+        };
+        let pixels = magnified.as_deref().unwrap_or(rgba);
+        self.upload_pixels(addr, width * detail, height * detail, pixels)?;
+        if let Some(texture) = self.textures.get_mut(&addr) {
+            if texture.detail != detail {
+                texture.detail = detail;
+                if self.current_texture_key == Some(addr) {
+                    self.set_texture(addr);
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// While on, textures the game loads are small bitmap text, and are
+    /// magnified to stay sharp.
+    pub fn set_text(&mut self, on: bool) {
+        self.text = on;
+    }
+
+    fn upload_pixels(
+        &mut self,
+        addr: u64,
+        width: u32,
+        height: u32,
+        rgba: &[u8],
+    ) -> Result<(), Error> {
         // Re-upload of the same texture at the same size: overwrite the image
         // in place. Games re-download constantly (Unreal refreshes lightmaps
         // every frame), and making a new image + descriptors each time both
@@ -1385,7 +1466,7 @@ impl Backend {
                 self.current_texture_key = Some(addr);
                 self.current_desc = t.descriptor;
                 self.current_desc_clamp = t.descriptor_clamp;
-                self.current_tex_size = [t.width as f32, t.height as f32];
+                self.current_tex_size = [(t.width / t.detail) as f32, (t.height / t.detail) as f32];
                 true
             }
             None => {
@@ -1481,7 +1562,7 @@ impl Backend {
             a_local: self.combine.alpha[2],
             a_other: self.combine.alpha[3],
             a_invert: self.combine.alpha[4],
-            chroma_enable: chroma_enable as i32,
+            chroma_enable: (chroma_enable && self.combine.keys_texture()) as i32,
             alpha_test_func: self.alpha_test.0,
             alpha_ref: self.alpha_test.1,
             gamma: self.gamma_override.unwrap_or(self.gamma),
@@ -2274,7 +2355,7 @@ impl Backend {
                     self.depth_image,
                     vk::ImageLayout::TRANSFER_DST_OPTIMAL,
                     &vk::ClearDepthStencilValue {
-                        depth: 1.0,
+                        depth: crate::state::FARTHEST,
                         stencil: 0,
                     },
                     &[depth_range],
@@ -2321,7 +2402,7 @@ impl Backend {
                 },
                 vk::ClearValue {
                     depth_stencil: vk::ClearDepthStencilValue {
-                        depth: 1.0,
+                        depth: crate::state::FARTHEST,
                         stencil: 0,
                     },
                 },
@@ -2828,16 +2909,17 @@ fn map_blend_factor(code: i32) -> vk::BlendFactor {
     }
 }
 
-/// GR_CMP_* -> VkCompareOp.
+/// GR_CMP_* -> VkCompareOp, mirrored because the depth buffer is reversed (see
+/// `state::FARTHEST`).
 fn map_compare_op(code: i32) -> vk::CompareOp {
     match code {
         0 => vk::CompareOp::NEVER,
-        1 => vk::CompareOp::LESS,
+        1 => vk::CompareOp::GREATER,
         2 => vk::CompareOp::EQUAL,
-        3 => vk::CompareOp::LESS_OR_EQUAL,
-        4 => vk::CompareOp::GREATER,
+        3 => vk::CompareOp::GREATER_OR_EQUAL,
+        4 => vk::CompareOp::LESS,
         5 => vk::CompareOp::NOT_EQUAL,
-        6 => vk::CompareOp::GREATER_OR_EQUAL,
+        6 => vk::CompareOp::LESS_OR_EQUAL,
         _ => vk::CompareOp::ALWAYS,
     }
 }
@@ -3686,6 +3768,7 @@ unsafe fn create_gpu_texture(
             descriptor_clamp,
             width,
             height,
+            detail: 1,
             used_frame,
         },
         pending_upload,
@@ -3695,6 +3778,54 @@ unsafe fn create_gpu_texture(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn line(a: [f32; 2], b: [f32; 2]) -> [[f32; 2]; 6] {
+        let end = |pos| DrawVertex {
+            pos,
+            ..Default::default()
+        };
+        line_triangles(end(a), end(b), 1.0).map(|v| v.pos)
+    }
+
+    #[test]
+    fn the_chroma_key_ignores_a_texture_that_is_not_used() {
+        use crate::types::CombineOther;
+        let mut state = crate::state::State::default();
+        for (other, keyed) in [
+            (CombineOther::Texture, true),
+            (CombineOther::Constant, false),
+            (CombineOther::Iterated, false),
+            (CombineOther::None, false),
+        ] {
+            state.color_combine.other = other;
+            assert_eq!(CombineParams::from_state(&state).keys_texture(), keyed);
+        }
+    }
+
+    #[test]
+    fn lines_cover_the_pixels_from_end_to_end() {
+        let across = line([10.5, 20.5], [14.5, 20.5]);
+        assert_eq!(across[0], [10.0, 20.0]);
+        assert_eq!(across[5], [15.0, 21.0]);
+        let down = line([10.5, 20.5], [10.5, 24.5]);
+        assert_eq!(down[0], [11.0, 20.0]);
+        assert_eq!(down[5], [10.0, 25.0]);
+    }
+
+    #[test]
+    fn a_line_without_length_is_a_dot() {
+        let dot = line([10.5, 20.5], [10.5, 20.5]);
+        assert_eq!((dot[0], dot[5]), ([10.0, 20.0], [11.0, 21.0]));
+    }
+
+    #[test]
+    fn nearer_passes_a_less_comparison() {
+        // The depth buffer is reversed, so GR_CMP_LESS compares greater.
+        assert!(map_compare_op(1) == vk::CompareOp::GREATER);
+        assert!(map_compare_op(3) == vk::CompareOp::GREATER_OR_EQUAL);
+        assert!(map_compare_op(4) == vk::CompareOp::LESS);
+        assert!(map_compare_op(6) == vk::CompareOp::LESS_OR_EQUAL);
+    }
 
     #[test]
     fn clear_respects_color_and_depth_write_masks() {
@@ -3801,6 +3932,7 @@ mod tests {
             descriptor_clamp: vk::DescriptorSet::null(),
             width: 16,
             height: 16,
+            detail: 1,
             used_frame: 4,
         };
         let mut textures = HashMap::from([(42, texture)]);

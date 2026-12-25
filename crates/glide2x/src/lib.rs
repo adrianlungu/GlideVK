@@ -20,7 +20,7 @@ mod metal_fatigue;
 
 use glidevk_core::state::DepthMode;
 use glidevk_core::types::*;
-use glidevk_core::vk::{BlendConfig, CombineParams, DepthConfig, DrawVertex};
+use glidevk_core::vk::{line_triangles, BlendConfig, CombineParams, DepthConfig, DrawVertex};
 use glidevk_core::Context;
 
 static CONTEXT: Mutex<Option<Context>> = Mutex::new(None);
@@ -611,7 +611,7 @@ fn unsnap(v: f32) -> f32 {
 
 /// Read a fixed `GrVertex` into the backend's normalized form. Colors are Glide
 /// floats in [0, 255]; ST come from TMU0's (s/w, t/w). Depth is derived from
-/// `ooz` (65535/w): larger ooz = nearer, mapped to a smaller [0,1] depth.
+/// `ooz` (65535/w): larger ooz = nearer.
 unsafe fn read_vertex(base: *const u8) -> DrawVertex {
     let ooz = f32_at(base, V_OOZ);
     DrawVertex {
@@ -657,9 +657,7 @@ unsafe fn read_vertex(base: *const u8) -> DrawVertex {
 }
 
 /// Give each vertex the depth the active `grDepthBufferMode` implies (see
-/// `DepthMode::vertex_depth`). W is interpolated per vertex, which is exact
-/// for small primitives and close enough for the rest until depth moves to the
-/// fragment shader.
+/// `DepthMode::vertex_depth`).
 fn apply_depth_mode(mode: DepthMode, tris: &mut [DrawVertex]) {
     if mode == DepthMode::WBuffer {
         for v in tris.iter_mut() {
@@ -1298,7 +1296,7 @@ pub extern "system" fn grBufferClear(color: u32, alpha: u8, depth: u32) {
         if let Some(b) = ctx.backend.as_mut() {
             if let Err(error) = b.clear_masked(
                 c,
-                depth,
+                ctx.state.depth_mode.clear_depth(depth),
                 ctx.state.color_mask_rgb,
                 ctx.state.color_mask_alpha,
                 ctx.state.depth_write,
@@ -2077,6 +2075,36 @@ pub unsafe extern "system" fn grDrawTriangle(
     log_texcoords(&tris, tex_size, &shade);
 }
 
+/// Metal Fatigue draws the box around a selection with these.
+#[export_name = "grDrawLine"]
+pub unsafe extern "system" fn grDrawLine(a: *const core::ffi::c_void, b: *const core::ffi::c_void) {
+    let t0 = log_enabled().then(std::time::Instant::now);
+    let mut ends = [read_vertex(a as *const u8), read_vertex(b as *const u8)];
+    let mut draw_error = None;
+    with_draw_ctx(|ctx| {
+        apply_depth_mode(ctx.state.depth_mode, &mut ends);
+        bind_draw_texture(ctx);
+        let Some(bk) = ctx.backend.as_mut() else {
+            return;
+        };
+        let key = ctx.state.chroma_key;
+        bk.set_combine(CombineParams::from_state(&ctx.state));
+        bk.set_blend(BlendConfig::from_state(&ctx.state));
+        bk.set_depth(DepthConfig::from_state(&ctx.state));
+        bk.set_chroma(ctx.state.chromakey_enabled, [key[0], key[1], key[2]]);
+        bk.set_alpha_test(ctx.state.alpha_test_func, ctx.state.alpha_test_ref);
+        bk.set_clamp(ctx.state.tex_clamp);
+        let tris = line_triangles(ends[0], ends[1], bk.line_width());
+        draw_error = bk.draw_triangles(&tris).err();
+    });
+    if let Some(error) = draw_error {
+        log_backend_error("grDrawLine", &error, &DRAW_ERROR_LOG_COUNT);
+    }
+    if let Some(t0) = t0 {
+        perf_draw(2, t0.elapsed().as_nanos() as u64);
+    }
+}
+
 #[export_name = "grDrawPolygonVertexList"]
 pub unsafe extern "system" fn grDrawPolygonVertexList(
     nverts: i32,
@@ -2264,7 +2292,6 @@ pub extern "system" fn grCullMode(mode: i32) {
     });
 }
 stub!("grDepthBiasLevel", gr_depth_bias(level: i16));
-stub!("grDrawLine", gr_draw_line(a: *const core::ffi::c_void, b: *const core::ffi::c_void));
 stub!("grErrorSetCallback", gr_error_cb(cb: *const core::ffi::c_void));
 stub!("grFogColorValue", gr_fog_color(color: u32));
 stub!("grFogTable", gr_fog_table(table: *const u8));
@@ -2315,6 +2342,17 @@ stub!("guTexCombineFunction", gu_tex_combine_fn(tmu: u32, func: i32));
 #[export_name = "glidevkFrameResult"]
 pub extern "system" fn glidevkFrameResult() -> i32 {
     with_ctx(|ctx| ctx.present_errors as i32).unwrap_or(-1)
+}
+
+/// For programs that know the game: textures loaded while this is on hold small
+/// bitmap text, and are magnified to stay sharp.
+#[export_name = "glidevkText"]
+pub extern "system" fn glidevkText(on: FxBool) {
+    with_ctx(|ctx| {
+        if let Some(backend) = ctx.backend.as_mut() {
+            backend.set_text(on != 0);
+        }
+    });
 }
 
 #[export_name = "glidevkCenterPixel"]
