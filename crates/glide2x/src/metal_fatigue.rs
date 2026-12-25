@@ -26,6 +26,13 @@
 //! be reached, and a click on it from another app locks the window before it
 //! moves. With `GLIDEVK_WINDOWED=1` the game only gets the mouse once the
 //! pointer rests on the picture ([`Hover`]).
+//!
+//! # Changing options
+//!
+//! When its options change, the game unloads `GlideRendEng.dll`, and with it
+//! this library, then loads both again, often elsewhere. Miles, the mouse and
+//! the exception handler would still call the old copy, so it stays loaded once
+//! any of them can, and each new renderer is looked up again.
 #![cfg_attr(not(all(windows, target_arch = "x86")), allow(dead_code))]
 
 /// Identifies one build of a PE file by its header.
@@ -159,6 +166,7 @@ mod imp {
     #[link(name = "kernel32")]
     extern "system" {
         fn GetModuleHandleA(name: *const c_char) -> usize;
+        fn GetModuleHandleExA(flags: u32, address: *const c_void, module: *mut usize) -> i32;
         fn GetProcAddress(module: usize, name: *const c_char) -> usize;
         fn VirtualProtect(at: *mut c_void, size: usize, protect: u32, old: *mut u32) -> i32;
         fn GetCurrentThreadId() -> u32;
@@ -430,7 +438,9 @@ mod imp {
         CONTINUE_EXECUTION
     }
 
+    /// Watch the particle code of the renderer that is loaded now.
     unsafe fn guard_colour_read(renderer: usize) -> bool {
+        COLOUR_READ_AT.store(0, Ordering::Relaxed);
         let code = image(renderer);
         if !code[COLOUR_READ_RVA..].starts_with(&COLOUR_READ)
             || !code[NEXT_PARTICLE_RVA..].starts_with(&NEXT_PARTICLE)
@@ -438,7 +448,25 @@ mod imp {
             return false;
         }
         COLOUR_READ_AT.store(renderer + COLOUR_READ_RVA, Ordering::Relaxed);
-        AddVectoredExceptionHandler(1, catch_colour_read) != 0
+        true
+    }
+
+    /// Keep this library loaded until the game ends.
+    fn stay_loaded() {
+        const PIN: u32 = 1;
+        const FROM_ADDRESS: u32 = 4;
+        let mut module = 0;
+        // SAFETY: any address in this library identifies it.
+        let pinned = unsafe {
+            GetModuleHandleExA(
+                PIN | FROM_ADDRESS,
+                stay_loaded as *const c_void,
+                &mut module,
+            )
+        };
+        if pinned == 0 {
+            glidevk_log("Metal Fatigue: could not stay loaded");
+        }
     }
 
     /// Whether this is Wine on macOS, where Rosetta runs the game.
@@ -455,13 +483,13 @@ mod imp {
         !system.is_null() && CStr::from_ptr(system) == c"Darwin"
     }
 
-    /// Apply the fixes once, if this process is Metal Fatigue. Called when the
+    /// Apply the fixes, if this process is Metal Fatigue. Called each time the
     /// game opens Glide, by which time it has loaded both libraries.
     pub fn install() {
         static ONCE: Once = Once::new();
         // SAFETY: every address comes from the loader and is checked against
         // the known builds before use.
-        ONCE.call_once(|| unsafe {
+        unsafe {
             let Some(renderer) = module(c"GlideRendEng.dll", GLIDE_REND_ENG) else {
                 return;
             };
@@ -469,14 +497,19 @@ mod imp {
                 return;
             }
             let guarded = guard_colour_read(renderer);
-            let lock = match module(c"MSS32.DLL", MSS32) {
-                Some(miles) => replace_thread_suspension(miles),
-                None => Err("another version of Miles"),
-            };
-            glidevk_log(&format!(
-                "Metal Fatigue: Miles lock={lock:?}, particle guard={guarded}"
-            ));
-        });
+            ONCE.call_once(|| {
+                stay_loaded();
+                let handler = AddVectoredExceptionHandler(1, catch_colour_read) != 0;
+                let lock = match module(c"MSS32.DLL", MSS32) {
+                    Some(miles) => replace_thread_suspension(miles),
+                    None => Err("another version of Miles"),
+                };
+                glidevk_log(&format!(
+                    "Metal Fatigue: Miles lock={lock:?}, particle guard={}",
+                    guarded && handler
+                ));
+            });
+        }
     }
 
     /// Methods of `IDirectInputDevice8A`, which is what Wine hands out for
@@ -526,11 +559,10 @@ mod imp {
     /// opens Glide on `hwnd`.
     pub fn share_mouse(hwnd: isize) {
         WINDOW.store(hwnd, Ordering::Relaxed);
-        static ONCE: Once = Once::new();
         // SAFETY: the addresses are those of the one build this accepts, whose
         // input object lives as long as the game. Glide is opened on the
         // thread that uses the mouse, so nothing calls it meanwhile.
-        ONCE.call_once(|| unsafe {
+        unsafe {
             let game = GetModuleHandleA(core::ptr::null());
             if build_of(image(game)) != Some(GAME) || !on_macos() {
                 return;
@@ -545,14 +577,22 @@ mod imp {
                 return;
             }
             let methods = *mouse as *const usize;
+            let ours = acquire_mouse as *const () as usize;
+            // Look at the method, not the table: a mod may have put its own
+            // copy of this table there. Taking that one again would make
+            // `acquire_mouse` call itself.
+            if *methods.add(ACQUIRE) == ours {
+                return;
+            }
+            stay_loaded();
             for (index, slot) in MOUSE_METHODS.iter().enumerate() {
                 slot.store(*methods.add(index), Ordering::Relaxed);
             }
             WINE_ACQUIRE.store(*methods.add(ACQUIRE), Ordering::Relaxed);
-            MOUSE_METHODS[ACQUIRE].store(acquire_mouse as *const () as usize, Ordering::Relaxed);
+            MOUSE_METHODS[ACQUIRE].store(ours, Ordering::Relaxed);
             *mouse = MOUSE_METHODS.as_ptr() as usize;
             glidevk_log("Metal Fatigue: the game takes the mouse only over its picture");
-        });
+        }
     }
 }
 
