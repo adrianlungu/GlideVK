@@ -317,7 +317,7 @@ struct GpuTexture {
     height: u32,
     /// Frame this texture was last bound or drawn. A re-upload may only overwrite
     /// the image in place when it was not used in the frame being recorded;
-    /// earlier frames are already complete (their fence is waited on).
+    /// the upload's barriers order it after earlier frames.
     used_frame: u32,
 }
 
@@ -399,6 +399,33 @@ impl CaptureMode {
     }
 }
 
+/// Everything a draw command depends on besides its vertices and the scissor.
+#[derive(Clone, Copy)]
+struct DrawState {
+    pipeline: vk::Pipeline,
+    descriptor: vk::DescriptorSet,
+    push: PushConstants,
+}
+
+impl DrawState {
+    fn push_bytes(&self) -> &[u8] {
+        // SAFETY: `PushConstants` is `repr(C)` with only four-byte fields.
+        unsafe {
+            std::slice::from_raw_parts(
+                &self.push as *const PushConstants as *const u8,
+                std::mem::size_of::<PushConstants>(),
+            )
+        }
+    }
+}
+
+/// Consecutive draws with the same state, recorded as one command.
+struct DrawBatch {
+    state: DrawState,
+    first: u32,
+    count: u32,
+}
+
 /// A Vulkan device bound to one Glide context.
 pub struct Backend {
     _entry: ash::Entry,
@@ -431,6 +458,14 @@ pub struct Backend {
     vertex_memory: vk::DeviceMemory,
     /// CPU-side vertices for the frame being recorded.
     vertices: Vec<DrawVertex>,
+    /// Draws not yet recorded, and the state last bound in this frame.
+    batch: Option<DrawBatch>,
+    bound: Option<DrawState>,
+    /// A frame was submitted and its fence not yet waited on, with what the
+    /// graphics card may still use for it.
+    frame_in_flight: bool,
+    in_flight_textures: Vec<GpuTexture>,
+    in_flight_uploads: Vec<SubmittedUploadBatch>,
     /// Draw calls dropped because the current frame exceeded the vertex buffer.
     dropped_draws: u64,
     readback_buffer: vk::Buffer,
@@ -450,7 +485,7 @@ pub struct Backend {
     /// Textures replaced this frame (by a re-upload). They can still be
     /// referenced by draws already recorded into the current command buffer, so
     /// destroying them immediately faults the GPU — hold them until the frame's
-    /// fence signals in `present_inner`, then destroy.
+    /// fence signals in `finish_frame`, then destroy.
     retired_textures: Vec<GpuTexture>,
     /// Ordered upload submissions not yet consumed by a frame submission.
     pending_uploads: Vec<PendingUpload>,
@@ -800,6 +835,11 @@ impl Backend {
             vertex_buffer,
             vertex_memory,
             vertices: Vec::new(),
+            batch: None,
+            bound: None,
+            frame_in_flight: false,
+            in_flight_textures: Vec::new(),
+            in_flight_uploads: Vec::new(),
             dropped_draws: 0,
             readback_buffer,
             readback_memory,
@@ -961,6 +1001,9 @@ impl Backend {
         // SAFETY: ensure_frame began a render pass using a framebuffer that
         // contains both attachments and rect is clamped to its extent.
         if !attachments.is_empty() {
+            self.flush_batch();
+            // MoltenVK loses the push constants in a clear: bind all state again.
+            self.bound = None;
             unsafe {
                 self.device
                     .cmd_clear_attachments(self.command_buffer, &attachments, &[rect]);
@@ -1058,7 +1101,8 @@ impl Backend {
     }
 
     /// Last presented frame's center-pixel color as RGBA. Smoke-test aid.
-    pub fn center_pixel_rgba(&self) -> [u8; 4] {
+    pub fn center_pixel_rgba(&mut self) -> [u8; 4] {
+        let _ = self.finish_frame();
         self.last_center_pixel
     }
 
@@ -1222,7 +1266,7 @@ impl Backend {
         // every frame), and making a new image + descriptors each time both
         // costs milliseconds and used to exhaust the descriptor pool. Only safe
         // when the texture is not already bound in the frame being recorded;
-        // earlier frames have completed (their fence is waited on at present).
+        // the upload's barriers order it after earlier frames.
         let frame = self.frame_num;
         let deferred = self.swapchain.is_some();
         let upload_already_pending = self
@@ -1308,7 +1352,7 @@ impl Backend {
             // Do NOT destroy eagerly: a re-upload can happen mid-frame (P8
             // palette re-decode) while draws already recorded this frame still
             // reference `old`. Retire it and destroy once the frame's fence
-            // signals (see `present_inner`).
+            // signals (see `finish_frame`).
             self.retired_textures.push(old);
             if self.current_texture_key == Some(addr) {
                 // Future draws must use the replacement descriptor; previous
@@ -1374,6 +1418,7 @@ impl Backend {
         profile_vk_call("draw_ensure_frame", || self.ensure_frame())?;
 
         if self.scissor_dirty {
+            self.flush_batch();
             let extent = self.swapchain.as_ref().unwrap().extent;
             let scissor = clip_scissor(
                 self.clip_window,
@@ -1465,47 +1510,32 @@ impl Backend {
         profile_vk_call("draw_vertex_copy", || {
             self.vertices.extend_from_slice(verts)
         });
-        // SAFETY: the descriptor/pipeline handles are owned by `self`.
-        unsafe {
-            profile_vk_call("draw_bind_pipeline", || {
-                self.device.cmd_bind_pipeline(
-                    self.command_buffer,
-                    vk::PipelineBindPoint::GRAPHICS,
-                    pipeline,
-                )
-            });
-            let desc = if self.clamp_mode {
+        let state = DrawState {
+            pipeline,
+            descriptor: if self.clamp_mode {
                 self.current_desc_clamp
             } else {
                 self.current_desc
-            };
-            profile_vk_call("draw_bind_descriptors", || {
-                self.device.cmd_bind_descriptor_sets(
-                    self.command_buffer,
-                    vk::PipelineBindPoint::GRAPHICS,
-                    self.pipeline_layout,
-                    0,
-                    &[desc],
-                    &[],
-                )
-            });
-            let push_bytes = std::slice::from_raw_parts(
-                &push as *const PushConstants as *const u8,
-                std::mem::size_of::<PushConstants>(),
-            );
-            profile_vk_call("draw_push_constants", || {
-                self.device.cmd_push_constants(
-                    self.command_buffer,
-                    self.pipeline_layout,
-                    vk::ShaderStageFlags::VERTEX | vk::ShaderStageFlags::FRAGMENT,
-                    0,
-                    push_bytes,
-                )
-            });
-            profile_vk_call("draw_command", || {
-                self.device
-                    .cmd_draw(self.command_buffer, verts.len() as u32, 1, first, 0)
-            });
+            },
+            push,
+        };
+        let count = verts.len() as u32;
+        match self.batch.as_mut() {
+            Some(batch)
+                if batch.state.pipeline == state.pipeline
+                    && batch.state.descriptor == state.descriptor
+                    && batch.state.push_bytes() == state.push_bytes() =>
+            {
+                batch.count += count;
+            }
+            _ => {
+                self.flush_batch();
+                self.batch = Some(DrawBatch {
+                    state,
+                    first,
+                    count,
+                });
+            }
         }
         // Glide retains its texture binding across frames. Mark the texture
         // actually referenced by this draw even if there was no grTexSource
@@ -1513,6 +1543,75 @@ impl Backend {
         // before the recorded commands execute.
         mark_texture_drawn(&mut self.textures, self.current_texture_key, self.frame_num);
         self.vertex_count += verts.len() as u32;
+        Ok(())
+    }
+
+    /// Record the collected draws. Needed before anything else goes into the
+    /// render pass, so that commands keep the game's order.
+    fn flush_batch(&mut self) {
+        let Some(DrawBatch {
+            state,
+            first,
+            count,
+        }) = self.batch.take()
+        else {
+            return;
+        };
+        let bound = self.bound.replace(state);
+        // SAFETY: a batch only exists while the command buffer is recording,
+        // and its handles are owned by `self` until the frame completes.
+        unsafe {
+            if bound.is_none_or(|bound| bound.pipeline != state.pipeline) {
+                self.device.cmd_bind_pipeline(
+                    self.command_buffer,
+                    vk::PipelineBindPoint::GRAPHICS,
+                    state.pipeline,
+                );
+            }
+            if bound.is_none_or(|bound| bound.descriptor != state.descriptor) {
+                self.device.cmd_bind_descriptor_sets(
+                    self.command_buffer,
+                    vk::PipelineBindPoint::GRAPHICS,
+                    self.pipeline_layout,
+                    0,
+                    &[state.descriptor],
+                    &[],
+                );
+            }
+            if bound.is_none_or(|bound| bound.push_bytes() != state.push_bytes()) {
+                self.device.cmd_push_constants(
+                    self.command_buffer,
+                    self.pipeline_layout,
+                    vk::ShaderStageFlags::VERTEX | vk::ShaderStageFlags::FRAGMENT,
+                    0,
+                    state.push_bytes(),
+                );
+            }
+            self.device
+                .cmd_draw(self.command_buffer, count, 1, first, 0);
+        }
+    }
+
+    /// Wait for the submitted frame, then read back and free what it used.
+    fn finish_frame(&mut self) -> Result<(), Error> {
+        if !std::mem::take(&mut self.frame_in_flight) {
+            return Ok(());
+        }
+        // SAFETY: the fence belongs to the submitted frame; once it signals the
+        // graphics card no longer uses the resources held for that frame.
+        unsafe {
+            profile_vk_call("render_fence_wait", || {
+                self.device
+                    .wait_for_fences(&[self.in_flight], true, u64::MAX)
+            })?;
+            destroy_submitted_uploads(&self.device, self.command_pool, &mut self.in_flight_uploads);
+            for old in std::mem::take(&mut self.in_flight_textures) {
+                self.destroy_texture(&old);
+            }
+            // Swapchain format is B8G8R8A8_UNORM: bytes are B,G,R,A.
+            let px = std::slice::from_raw_parts(self.readback_mapped, 4);
+            self.last_center_pixel = [px[2], px[1], px[0], px[3]];
+        }
         Ok(())
     }
 
@@ -1550,6 +1649,8 @@ impl Backend {
     /// Tear down and rebuild the swapchain (and depth + framebuffers + LFB
     /// staging) for the surface's current size. Reuses the existing surface.
     fn recreate_swapchain(&mut self) -> Result<(), Error> {
+        self.finish_frame()?;
+        self.batch = None;
         let old = match self.swapchain.take() {
             Some(s) => s,
             None => return Ok(()),
@@ -1689,6 +1790,19 @@ impl Backend {
                 &vk::CommandBufferBeginInfo::default()
                     .flags(vk::CommandBufferUsageFlags::ONE_TIME_SUBMIT),
             )?;
+            // The previous frame may still be using the buffer.
+            let previous = vk::MemoryBarrier::default()
+                .src_access_mask(vk::AccessFlags::TRANSFER_WRITE)
+                .dst_access_mask(vk::AccessFlags::TRANSFER_WRITE);
+            self.device.cmd_pipeline_barrier(
+                self.vertex_upload_command,
+                vk::PipelineStageFlags::VERTEX_INPUT | vk::PipelineStageFlags::TRANSFER,
+                vk::PipelineStageFlags::TRANSFER,
+                vk::DependencyFlags::empty(),
+                &[previous],
+                &[],
+                &[],
+            );
             for (offset, chunk) in vertex_upload_chunks(&self.vertices) {
                 profile_vk_call("vertex_command_update", || {
                     self.device.cmd_update_buffer(
@@ -1727,6 +1841,7 @@ impl Backend {
         }
         // A swap with no draws still shows the clear color.
         self.ensure_frame()?;
+        self.flush_batch();
         let index = self.current_image.take().expect("frame begun above");
         let sc = self.swapchain.as_ref().unwrap();
         let image = sc.color_image;
@@ -1958,22 +2073,15 @@ impl Backend {
             // The recorded initialization only becomes effective after submit.
             self.swapchain.as_mut().unwrap().targets_initialized = true;
 
-            // Wait so the readback pixel is valid (and single-frame-in-flight).
-            profile_vk_call("render_fence_wait", || {
-                self.device
-                    .wait_for_fences(&[self.in_flight], true, u64::MAX)
-            })?;
-            // The render submission waited on every batch semaphore, so its
-            // fence proves the staging resources are no longer in use.
-            destroy_submitted_uploads(&self.device, self.command_pool, &mut self.submitted_uploads);
-            // The frame that referenced any textures retired during recording is
-            // now complete on the GPU; it's safe to destroy them.
-            for old in std::mem::take(&mut self.retired_textures) {
-                self.destroy_texture(&old);
+            // The render submission waits on every upload batch, so its fence
+            // also proves those are done. The game goes on meanwhile; the next
+            // frame waits before it reuses anything.
+            self.frame_in_flight = true;
+            self.in_flight_uploads.append(&mut self.submitted_uploads);
+            self.in_flight_textures.append(&mut self.retired_textures);
+            if copy_full && capturing {
+                self.finish_frame()?;
             }
-            // Swapchain format is B8G8R8A8_UNORM: bytes are B,G,R,A.
-            let px = std::slice::from_raw_parts(self.readback_mapped, 4);
-            self.last_center_pixel = [px[2], px[1], px[0], px[3]];
 
             self.capture_extent = copy_full.then_some((extent.width, extent.height));
             // Full-frame CPU conversion only on a requested capture frame.
@@ -2033,6 +2141,10 @@ impl Backend {
         dst: &mut [u8],
     ) -> bool {
         let (lw, lh) = self.logical_size();
+        if self.finish_frame().is_err() {
+            dst.fill(0);
+            return false;
+        }
         let Some((fw, fh)) = self.capture_extent else {
             dst.fill(0);
             return false;
@@ -2082,18 +2194,11 @@ impl Backend {
                 self.recreate_swapchain()?;
             }
         }
+        self.finish_frame()?;
         let index;
         let sc = self.swapchain.as_mut().unwrap();
         // SAFETY: owned handles; single-frame-in-flight enforced by the fence.
         unsafe {
-            // Wait for the previous frame; the fence is reset just before submit
-            // in `present_inner`, so an out-of-date acquire here leaves it
-            // signaled (no hang) and the swapchain gets recreated.
-            profile_vk_call("previous_frame_fence_wait", || {
-                self.device
-                    .wait_for_fences(&[self.in_flight], true, u64::MAX)
-            })?;
-
             let (idx, _) = profile_vk_call("acquire_next_image", || {
                 sc.swapchain_loader.acquire_next_image(
                     sc.swapchain,
@@ -2265,6 +2370,8 @@ impl Backend {
             // are (re)bound per draw, since they can change between draws.
         }
         self.current_image = Some(index);
+        self.batch = None;
+        self.bound = None;
         self.vertex_count = 0;
         self.vertices.clear();
         Ok(())
@@ -2276,6 +2383,7 @@ impl Drop for Backend {
         // SAFETY: destroy in reverse creation order after the device is idle.
         unsafe {
             let _ = self.device.device_wait_idle();
+            let _ = self.finish_frame();
             destroy_pending_uploads(&self.device, self.command_pool, &mut self.pending_uploads);
             destroy_submitted_uploads(&self.device, self.command_pool, &mut self.submitted_uploads);
             if let Some(sc) = &self.swapchain {

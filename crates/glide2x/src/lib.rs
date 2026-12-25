@@ -2321,7 +2321,7 @@ pub extern "system" fn glidevkFrameResult() -> i32 {
 pub extern "system" fn glidevkCenterPixel() -> u32 {
     with_ctx(|ctx| {
         ctx.backend
-            .as_ref()
+            .as_mut()
             .map(|b| {
                 let [r, g, bl, a] = b.center_pixel_rgba();
                 (r as u32) << 24 | (g as u32) << 16 | (bl as u32) << 8 | a as u32

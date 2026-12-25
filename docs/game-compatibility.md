@@ -373,6 +373,18 @@ refuses the game the mouse until the pointer has rested on the picture for
 `examples/wine_metal_fatigue_mouse.c` checks this without a display. It can't
 check the drag itself, which macOS does.
 
+## Drawing speed
+
+Metal Fatigue sends every triangle by itself, up to 4,000 per frame. The backend
+records consecutive draws with the same state as one command (`flush_batch`), and
+lets the game go on while the graphics card draws (`finish_frame` waits before
+anything of that frame is reused). MoltenVK loses push constants in
+`vkCmdClearAttachments`, so all state is bound again after a clear.
+
+`examples/wine_draws.c` times this, and its `check` mode compares two builds on
+random frames. Time without `GLIDEVK_LOG`: with thousands of draws per frame it
+costs more than the drawing, and `GLIDEVK_PROFILE_ONLY` costs more still.
+
 ## Launch notes
 - Deus Ex: `examples/deusex_glidevk.sh install` then `run` (direct launch in
   the prefix; the Wine virtual desktop it used to need is gone). Set
