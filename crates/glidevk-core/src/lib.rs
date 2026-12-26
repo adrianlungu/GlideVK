@@ -52,6 +52,8 @@ pub struct Context {
     pub backend: Option<vk::Backend>,
     /// TMU address selected by the last `grTexSource`.
     pub bound_texture: u32,
+    /// Drawn instead of that texture, until the next `grTexSource`.
+    pub picture: Option<UsedPicture>,
 }
 
 impl Context {
@@ -59,6 +61,21 @@ impl Context {
         Self::default()
     }
 }
+
+/// Part of a picture that a program supplied, in place of a texture.
+#[derive(Clone, Copy)]
+pub struct UsedPicture {
+    pub key: u32,
+    /// From the texture's coordinates to the picture's: Glide's run from 0 to
+    /// 256 along the longer side, whatever the size.
+    pub scale: f32,
+    pub offset: [f32; 2],
+}
+
+/// Pictures share the backend's textures with those at TMU addresses, and with
+/// the variants of palettised ones.
+#[cfg(feature = "vulkan")]
+const PICTURES: u64 = 1 << 63;
 
 /// A palettised texture freshly decoded and uploaded by
 /// [`Context::bind_for_draw`], returned for diagnostics.
@@ -77,6 +94,7 @@ impl Context {
     /// when a plain texture is unknown (the backend falls back to white).
     pub fn bind_texture(&mut self, addr: u32) -> bool {
         self.bound_texture = addr;
+        self.picture = None;
         if self.textures.is_p8(addr) {
             return true;
         }
@@ -84,6 +102,44 @@ impl Context {
             Some(b) => b.set_texture(addr as u64),
             None => false,
         }
+    }
+
+    /// Keep a picture to draw with later, `detail` pixels per texel.
+    pub fn add_picture(&mut self, key: u32, size: [u32; 2], detail: u32, rgba: &[u8]) -> bool {
+        let key = PICTURES | u64::from(key);
+        self.backend
+            .as_mut()
+            .is_some_and(|b| b.upload_picture(key, size, detail, rgba).is_ok())
+    }
+
+    pub fn remove_picture(&mut self, key: u32) {
+        if self.picture.is_some_and(|picture| picture.key == key) {
+            self.picture = None;
+        }
+        if let Some(b) = self.backend.as_mut() {
+            b.release_texture(PICTURES | u64::from(key));
+        }
+    }
+
+    /// Draw with a picture instead of the bound texture until another one is
+    /// bound. The texture is the part of it from texel `at` on, and `size`
+    /// texels along its longer side. Returns false, and changes nothing, if
+    /// there is no such picture.
+    pub fn use_picture(&mut self, key: u32, at: [u32; 2], size: u32) -> bool {
+        let Some([width, height]) = self
+            .backend
+            .as_ref()
+            .and_then(|b| b.texture_size(PICTURES | u64::from(key)))
+        else {
+            return false;
+        };
+        let whole = width.max(height).max(1) as f32;
+        self.picture = Some(UsedPicture {
+            key,
+            scale: size as f32 / whole,
+            offset: at.map(|at| at as f32 * 256.0 / whole),
+        });
+        true
     }
 
     /// Download of a `GR_TEXFMT_P_8` texture: keep its indices for draw-time
@@ -113,6 +169,13 @@ impl Context {
     pub fn bind_for_draw(&mut self) -> Option<P8Uploaded> {
         let addr = self.bound_texture;
         let b = self.backend.as_mut()?;
+        if let Some(picture) = self.picture {
+            if b.set_texture(PICTURES | u64::from(picture.key)) {
+                return None;
+            }
+            self.picture = None;
+            b.set_texture(u64::from(addr));
+        }
         let resolved = self.textures.p8_draw(addr)?;
         let palette_id = self.textures.palette_id();
         for key in resolved.release {

@@ -1489,6 +1489,27 @@ impl Backend {
         Ok(())
     }
 
+    /// A picture from outside the game, `detail` pixels per texel.
+    pub fn upload_picture(
+        &mut self,
+        key: u64,
+        [width, height]: [u32; 2],
+        detail: u32,
+        rgba: &[u8],
+    ) -> Result<(), Error> {
+        self.upload_pixels(key, width, height, self.smoothing.mipmaps, rgba)?;
+        if let Some(texture) = self.textures.get_mut(&key) {
+            texture.detail = detail.max(1);
+        }
+        Ok(())
+    }
+
+    /// Width and height in texels.
+    pub fn texture_size(&self, key: u64) -> Option<[u32; 2]> {
+        let texture = self.textures.get(&key)?;
+        Some([texture.width, texture.height].map(|side| side / texture.detail))
+    }
+
     /// While on, textures the game loads are small bitmap text, and are
     /// magnified to stay sharp.
     pub fn set_text(&mut self, on: bool) {

@@ -21,7 +21,7 @@ mod metal_fatigue;
 use glidevk_core::state::DepthMode;
 use glidevk_core::types::*;
 use glidevk_core::vk::{line_triangles, BlendConfig, CombineParams, DepthConfig, DrawVertex};
-use glidevk_core::Context;
+use glidevk_core::{Context, UsedPicture};
 
 static CONTEXT: Mutex<Option<Context>> = Mutex::new(None);
 /// Frame counter (bumped each `grBufferSwap`) for frame-gated debug logging.
@@ -666,6 +666,16 @@ fn apply_depth_mode(mode: DepthMode, tris: &mut [DrawVertex]) {
     }
 }
 
+/// Move texture coordinates to the part of the picture in use.
+fn place_picture(picture: Option<UsedPicture>, tris: &mut [DrawVertex]) {
+    if let Some(UsedPicture { scale, offset, .. }) = picture {
+        for v in tris {
+            v.tex[0] = v.tex[0] * scale + offset[0] * v.oow;
+            v.tex[1] = v.tex[1] * scale + offset[1] * v.oow;
+        }
+    }
+}
+
 /// Bind the texture selected by `grTexSource` for a draw (see
 /// `Context::bind_for_draw`), logging each freshly decoded palette variant.
 fn bind_draw_texture(ctx: &mut Context) {
@@ -957,6 +967,7 @@ fn submit_fan(verts: &[DrawVertex]) {
             ));
         }
         apply_depth_mode(ctx.state.depth_mode, &mut tris);
+        place_picture(ctx.picture, &mut tris);
         cull_triangles(ctx.state.cull_mode, &mut tris);
         bind_draw_texture(ctx);
         if let Some(b) = ctx.backend.as_mut() {
@@ -2048,6 +2059,7 @@ pub unsafe extern "system" fn grDrawTriangle(
             shade = shade_desc(&ctx.state);
         }
         apply_depth_mode(ctx.state.depth_mode, &mut tris);
+        place_picture(ctx.picture, &mut tris);
         if !triangle_should_draw(ctx.state.cull_mode, &tris) {
             return;
         }
@@ -2355,6 +2367,44 @@ pub extern "system" fn glidevkText(on: FxBool) {
     });
 }
 
+/// For programs that know the game: keep a picture of `width` x `height` RGBA
+/// pixels, `detail` of them per texel along each axis, under a key of its own.
+///
+/// # Safety
+/// `rgba` has to point to `width * height * 4` bytes.
+#[export_name = "glidevkAddPicture"]
+pub unsafe extern "system" fn glidevkAddPicture(
+    key: u32,
+    width: u32,
+    height: u32,
+    detail: u32,
+    rgba: *const u8,
+) -> FxBool {
+    const LARGEST: u32 = 4096;
+    if rgba.is_null() || !(1..=LARGEST).contains(&width) || !(1..=LARGEST).contains(&height) {
+        return 0;
+    }
+    let rgba = std::slice::from_raw_parts(rgba, (width * height * 4) as usize);
+    with_ctx(|ctx| ctx.add_picture(key, [width, height], detail, rgba))
+        .is_some_and(|done| done)
+        .into()
+}
+
+#[export_name = "glidevkRemovePicture"]
+pub extern "system" fn glidevkRemovePicture(key: u32) {
+    with_ctx(|ctx| ctx.remove_picture(key));
+}
+
+/// Until the next `grTexSource`, draw with part of a picture instead of the
+/// texture: from texel `x`, `y` on, `size` texels along the texture's longer
+/// side. 0 if there is no such picture: the texture is drawn.
+#[export_name = "glidevkUsePicture"]
+pub extern "system" fn glidevkUsePicture(key: u32, x: u32, y: u32, size: u32) -> FxBool {
+    with_ctx(|ctx| ctx.use_picture(key, [x, y], size))
+        .is_some_and(|used| used)
+        .into()
+}
+
 #[export_name = "glidevkCenterPixel"]
 pub extern "system" fn glidevkCenterPixel() -> u32 {
     with_ctx(|ctx| {
@@ -2387,6 +2437,26 @@ mod tests {
         assert_eq!(dv.pos, [100.0, 50.0]);
         assert_eq!(dv.color, [1.0, 0.0, 0.0, 1.0]);
         assert_eq!(dv.tex, [0.5, 0.25]);
+    }
+
+    #[test]
+    fn a_picture_moves_texture_coordinates_in_perspective() {
+        let vertex = DrawVertex {
+            tex: [4.0, 2.0],
+            oow: 0.5,
+            ..Default::default()
+        };
+        let mut tris = [vertex; 3];
+        place_picture(None, &mut tris);
+        assert_eq!(tris[0].tex, [4.0, 2.0]);
+        let picture = UsedPicture {
+            key: 1,
+            scale: 0.125,
+            offset: [32.0, 64.0],
+        };
+        place_picture(Some(picture), &mut tris);
+        // 8, 4 on the texture is 33, 64.5 in the picture.
+        assert_eq!(tris[2].tex.map(|t| t / 0.5), [33.0, 64.5]);
     }
 
     #[test]

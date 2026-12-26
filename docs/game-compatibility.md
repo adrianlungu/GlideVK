@@ -378,6 +378,14 @@ the outline of the view on the map.
 `glidevkText(0)` and hold white letters are magnified with clean edges
 (`magnify.rs`).
 
+So are pictures. `glidevkAddPicture(key, width, height, detail, rgba)` keeps one,
+with `detail` pixels per texel. After a `grTexSource`,
+`glidevkUsePicture(key, x, y, size)` draws part of it instead of that texture:
+from texel `x`, `y` on, `size` texels along the texture's longer side, until the
+next `grTexSource`. It returns 0, and the texture is drawn, if there is no such
+picture. `glidevkRemovePicture(key)` forgets it. One picture can cover many
+squares of a map this way, without a pattern that repeats.
+
 ## Metal Fatigue — a window that can't be moved
 
 The game takes the mouse exclusively through DirectInput and takes it back as
