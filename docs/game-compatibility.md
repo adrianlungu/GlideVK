@@ -86,6 +86,7 @@ sequence). Getting there fixed a chain of real Glide-vs-Vulkan mismatches:
   were swapped).
 - **Base-mip only** — `grTexDownloadMipMapLevel` sends one level per call; keep
   only `this_lod == large_lod` (base) to avoid over-reading sub-mip data.
+  GlideVK makes the smaller levels itself.
 - **Constant-color byte order** — Deus Ex declares an ABGR framebuffer
   (`grSstWinOpen` cformat=1) but supplies `grConstantColorValue` packed as
   `0xRRGGBBAA` (RGBA) regardless — a GlideDrv quirk real 3dfx/nGlide honour.

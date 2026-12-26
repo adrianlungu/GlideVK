@@ -1672,7 +1672,7 @@ pub unsafe extern "system" fn grTexDownloadMipMapLevel(
     _even_odd: u32,
     data: *const core::ffi::c_void,
 ) {
-    // We don't mipmap; keep only the base (largest) level. In Glide2 LOD counts
+    // Smaller levels are made from the base (largest) one. In Glide2 LOD counts
     // DOWN from 256, so the base level is `this_lod == large_lod`. Uploading a
     // smaller level with base-level dimensions would over-read `data`.
     if this_lod != large_lod {

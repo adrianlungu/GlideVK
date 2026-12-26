@@ -116,6 +116,13 @@ Exports are forced undecorated via `#[export_name]` and mirrored in
 Vulkan is reached through the in-prefix `vulkan-1.dll` → `winevulkan`, exactly as
 DXVK does. (`x86_64-w64-mingw32-gcc` and `wine` are the runtime prerequisites.)
 
+### Smoother picture
+
+Edges are drawn with 4x multisampling if the graphics card supports it, and
+textures that are shown smaller than they are use mipmaps. Textures with parts
+cut out by a chroma key stay as the game made them. Set `GLIDEVK_SMOOTH=0`
+before starting the game to turn both off.
+
 ### Frame-rate limit
 
 GlideVK limits presentation to 60 frames per second by default in both Glide 2

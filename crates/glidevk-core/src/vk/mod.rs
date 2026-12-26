@@ -18,7 +18,9 @@
 //! begun lazily on the first draw (or at present, for a bare clear).
 
 mod frame_pacer;
+mod mipmaps;
 
+use std::borrow::Cow;
 use std::collections::HashMap;
 use std::ffi::CStr;
 use std::io::Cursor;
@@ -336,24 +338,33 @@ impl From<vk::Result> for Error {
 }
 
 /// A texture resident on the GPU: image + backing memory + view + the
-/// descriptor set that binds it (with the shared sampler) to the shader.
+/// descriptor sets that bind it (with the shared samplers) to the shader.
 struct GpuTexture {
     image: vk::Image,
     memory: vk::DeviceMemory,
     view: vk::ImageView,
-    /// Descriptor bound with the REPEAT (wrap) sampler.
-    descriptor: vk::DescriptorSet,
-    /// Descriptor bound with the CLAMP sampler; selected when the game sets
-    /// grTexClampMode to clamp.
-    descriptor_clamp: vk::DescriptorSet,
+    descriptors: Descriptors,
     width: u32,
     height: u32,
+    /// Mipmap levels, 1 for a texture without any.
+    levels: u32,
+    /// The chroma key when this was uploaded, if none of the texture has that
+    /// colour. Nothing is then cut out of it, and it can be made smoother.
+    without_key: Option<[f32; 3]>,
     /// Pixels per texel along each axis, more than 1 for magnified text.
     detail: u32,
     /// Frame this texture was last bound or drawn. A re-upload may only overwrite
     /// the image in place when it was not used in the frame being recorded;
     /// the upload's barriers order it after earlier frames.
     used_frame: u32,
+}
+
+impl GpuTexture {
+    fn descriptor_sets(&self) -> Vec<vk::DescriptorSet> {
+        let mut sets = self.descriptors.all().to_vec();
+        sets.truncate(if self.levels > 1 { 4 } else { 2 });
+        sets
+    }
 }
 
 fn mark_texture_drawn(textures: &mut HashMap<u64, GpuTexture>, key: Option<u64>, frame: u32) {
@@ -395,9 +406,99 @@ struct Swapchain {
     color_image: vk::Image,
     color_memory: vk::DeviceMemory,
     color_view: vk::ImageView,
+    /// What is drawn into when multisampling; `color_image` then only receives
+    /// the finished picture.
+    multisampled: Option<Target>,
     framebuffer: vk::Framebuffer,
     targets_initialized: bool,
 }
+
+/// An image with its memory and view.
+#[derive(Clone, Copy)]
+struct Target {
+    image: vk::Image,
+    memory: vk::DeviceMemory,
+    view: vk::ImageView,
+}
+
+impl Target {
+    /// # Safety
+    /// No command that uses the image may still be running.
+    unsafe fn destroy(self, device: &ash::Device) {
+        device.destroy_image_view(self.view, None);
+        device.destroy_image(self.image, None);
+        device.free_memory(self.memory, None);
+    }
+}
+
+/// What makes the picture smoother than the original hardware's, as far as the
+/// device can do it. `GLIDEVK_SMOOTH=0` turns all of it off.
+#[derive(Clone, Copy)]
+struct Smoothing {
+    /// Samples per pixel, for smooth edges.
+    samples: vk::SampleCountFlags,
+    /// Smaller copies of each texture, for ground that does not shimmer.
+    mipmaps: bool,
+}
+
+impl Smoothing {
+    const OFF: Self = Self {
+        samples: vk::SampleCountFlags::TYPE_1,
+        mipmaps: false,
+    };
+
+    fn new(setting: Option<&str>, instance: &ash::Instance, physical: vk::PhysicalDevice) -> Self {
+        if setting == Some("0") {
+            return Self::OFF;
+        }
+        // SAFETY: a plain query of a device that `instance` listed.
+        let limits = unsafe { instance.get_physical_device_properties(physical) }.limits;
+        let samples = vk::SampleCountFlags::TYPE_4;
+        let supported =
+            limits.framebuffer_color_sample_counts & limits.framebuffer_depth_sample_counts;
+        Self {
+            samples: if supported.contains(samples) {
+                samples
+            } else {
+                vk::SampleCountFlags::TYPE_1
+            },
+            mipmaps: true,
+        }
+    }
+
+    fn multisampled(&self) -> bool {
+        self.samples != vk::SampleCountFlags::TYPE_1
+    }
+}
+
+/// One of something for each way to sample a texture.
+#[derive(Clone, Copy, Default)]
+struct Sampling<T> {
+    /// Only the texture as the game made it: `[REPEAT, CLAMP]`, for
+    /// `grTexClampMode`.
+    plain: [T; 2],
+    /// The same with its mipmaps.
+    smooth: [T; 2],
+}
+
+impl<T: Copy> Sampling<T> {
+    fn all(&self) -> [T; 4] {
+        let Self {
+            plain: [a, b],
+            smooth: [c, d],
+        } = *self;
+        [a, b, c, d]
+    }
+
+    fn get(&self, smooth: bool, clamp: bool) -> T {
+        let set = if smooth { self.smooth } else { self.plain };
+        set[usize::from(clamp)]
+    }
+}
+
+type Samplers = Sampling<vk::Sampler>;
+/// Both kinds are the same for a texture without mipmaps.
+type Descriptors = Sampling<vk::DescriptorSet>;
 
 /// When the backend copies a presented frame to the host for
 /// [`Backend::take_capture`] (the `GLIDEVK_CAPTURE` diagnostic).
@@ -507,11 +608,11 @@ pub struct Backend {
     readback_memory: vk::DeviceMemory,
     readback_mapped: *mut u8,
 
-    // P2 texturing: shared sampler + descriptor layout/pool, a texture cache
+    smoothing: Smoothing,
+
+    // P2 texturing: shared samplers + descriptor layout/pool, a texture cache
     // keyed by Glide TMU start address, and a 1x1 white default.
-    sampler: vk::Sampler,
-    /// CLAMP-address sampler, selected when the game sets grTexClampMode=clamp.
-    sampler_clamp: vk::Sampler,
+    samplers: Samplers,
     desc_set_layout: vk::DescriptorSetLayout,
     desc_pool: vk::DescriptorPool,
     /// Keyed by TMU address for plain textures, or `texture::variant_key` for
@@ -527,12 +628,9 @@ pub struct Backend {
     /// Submitted upload batches waiting to be consumed by a render submission.
     submitted_uploads: Vec<SubmittedUploadBatch>,
     default_texture: GpuTexture,
-    current_desc: vk::DescriptorSet,
+    current_desc: Descriptors,
     /// Cache key for the selected texture, if it is not the default texture.
     current_texture_key: Option<u64>,
-    /// The clamp-sampler descriptor for the currently bound texture; `draw`
-    /// selects between this and `current_desc` per `clamp_mode`.
-    current_desc_clamp: vk::DescriptorSet,
     /// Live grTexClampMode: true = CLAMP, false = REPEAT (wrap).
     clamp_mode: bool,
     current_tex_size: [f32; 2],
@@ -689,6 +787,8 @@ impl Backend {
         let queue_infos = [queue_info];
         // fillModeNonSolid enables VK_POLYGON_MODE_LINE for the GLIDEVK_WIREFRAME
         // debug mode (supported by all desktop drivers we target).
+        let setting = std::env::var("GLIDEVK_SMOOTH").ok();
+        let smoothing = Smoothing::new(setting.as_deref(), &instance, physical);
         let features = vk::PhysicalDeviceFeatures::default().fill_mode_non_solid(true);
         let device_info = vk::DeviceCreateInfo::default()
             .queue_create_infos(&queue_infos)
@@ -744,12 +844,10 @@ impl Backend {
             )?
         };
 
-        // Two shared samplers (REPEAT / CLAMP) selected per-draw by the game's
+        // Shared samplers (REPEAT / CLAMP) selected per-draw by the game's
         // grTexClampMode; each texture gets a descriptor bound to each. Plus a
         // 1x1 white default texture (bound whenever no game texture is selected).
-        let sampler = unsafe { create_sampler(&device, vk::SamplerAddressMode::REPEAT)? };
-        let sampler_clamp =
-            unsafe { create_sampler(&device, vk::SamplerAddressMode::CLAMP_TO_EDGE)? };
+        let samplers = unsafe { create_samplers(&device)? };
         let desc_set_layout = unsafe { create_desc_set_layout(&device)? };
         let desc_pool = unsafe { create_desc_pool(&device)? };
         let (default_texture, initial_upload) = unsafe {
@@ -759,10 +857,10 @@ impl Backend {
                 physical,
                 command_pool,
                 queue,
-                sampler,
-                sampler_clamp,
+                samplers,
                 desc_pool,
                 desc_set_layout,
+                1,
                 1,
                 1,
                 &[255, 255, 255, 255],
@@ -772,8 +870,7 @@ impl Backend {
             )?
         };
         let pending_uploads = initial_upload.into_iter().collect();
-        let current_desc = default_texture.descriptor;
-        let default_texture_desc_clamp = default_texture.descriptor_clamp;
+        let current_desc = default_texture.descriptors;
 
         // Shader modules + pipeline layout are shared by every cached pipeline.
         let vert_module = unsafe { load_shader(&device, VERT_SPV)? };
@@ -805,18 +902,20 @@ impl Backend {
                     extent,
                 )?;
                 render_extent = sc.extent;
-                let (di, dm, dv) =
-                    unsafe { create_depth_buffer(&instance, &device, physical, sc.extent)? };
+                let (di, dm, dv) = unsafe {
+                    create_depth_buffer(&instance, &device, physical, sc.extent, smoothing.samples)?
+                };
                 depth_image = di;
                 depth_memory = dm;
                 depth_view = dv;
-                let render_pass = create_render_pass(&device, sc.format)?;
+                let render_pass = create_render_pass(&device, sc.format, smoothing.samples)?;
                 create_framebuffers(
                     &instance,
                     &device,
                     physical,
                     render_pass,
                     depth_view,
+                    smoothing.samples,
                     &mut sc,
                 )?;
                 (Some(sc), render_pass)
@@ -881,8 +980,8 @@ impl Backend {
             readback_buffer,
             readback_memory,
             readback_mapped,
-            sampler,
-            sampler_clamp,
+            smoothing,
+            samplers,
             desc_set_layout,
             desc_pool,
             textures: HashMap::new(),
@@ -892,7 +991,6 @@ impl Backend {
             default_texture,
             current_desc,
             current_texture_key: None,
-            current_desc_clamp: default_texture_desc_clamp,
             clamp_mode: false,
             current_tex_size: [1.0, 1.0],
             text: false,
@@ -1066,10 +1164,31 @@ impl Backend {
         rgb_write: bool,
         alpha_write: bool,
     ) -> Result<(), Error> {
+        let blend = BlendConfig {
+            write_mask: clear_color_write_mask(rgb_write, alpha_write),
+            ..BlendConfig::default()
+        };
+        let combine = CombineParams {
+            color: [1, 0, 1, 0, 0], // LOCAL / CONSTANT
+            alpha: [1, 0, 1, 0, 0],
+            const_color: color,
+            alpha_it_lighting: 0,
+        };
+        self.draw_plain_quad(blend, combine, [0.0; 2])
+    }
+
+    /// Draw a quad over the clip window with nothing but the given state, with
+    /// the texture coordinate `tex` in the far corner.
+    fn draw_plain_quad(
+        &mut self,
+        blend: BlendConfig,
+        combine: CombineParams,
+        tex: [f32; 2],
+    ) -> Result<(), Error> {
         let needed = (self.vertex_count as u64 + 6) * VERTEX_STRIDE;
         if needed > VERTEX_CAPACITY_BYTES {
             return Err(Error::Loading(
-                "no vertex space for masked framebuffer clear".into(),
+                "no vertex space for a full-screen quad".into(),
             ));
         }
         let saved = (
@@ -1083,17 +1202,9 @@ impl Backend {
             self.wireframe,
             self.debug_flat,
         );
-        self.blend = BlendConfig {
-            write_mask: clear_color_write_mask(rgb_write, alpha_write),
-            ..BlendConfig::default()
-        };
+        self.blend = blend;
         self.depth_cfg = DepthConfig::default();
-        self.combine = CombineParams {
-            color: [1, 0, 1, 0, 0], // LOCAL / CONSTANT
-            alpha: [1, 0, 1, 0, 0],
-            const_color: color,
-            alpha_it_lighting: 0,
-        };
+        self.combine = combine;
         self.chroma = (false, [0.0; 3]);
         self.alpha_test = (7, 0.0);
         self.gamma = 1.0;
@@ -1103,6 +1214,7 @@ impl Backend {
         let [width, height] = self.logical_size;
         let v = |x, y| DrawVertex {
             pos: [x, y],
+            tex: [tex[0] * x / width, tex[1] * y / height],
             ..DrawVertex::default()
         };
         let quad = [
@@ -1125,6 +1237,45 @@ impl Backend {
             self.wireframe,
             self.debug_flat,
         ) = saved;
+        result
+    }
+
+    /// Draw the game's framebuffer writes over the picture. The image that is
+    /// multisampled cannot be copied into, and has to keep them for the next
+    /// frame.
+    fn draw_lfb(&mut self) -> Result<(), Error> {
+        const KEY: u64 = u64::MAX;
+        let extent = self.swapchain.as_ref().unwrap().extent;
+        let (w, h) = (extent.width, extent.height);
+        let mut pixels = vec![0; (w * h * 4) as usize];
+        self.unpack_lfb(w, h, &mut pixels, |[r, g, b, a]| [r, g, b, a]);
+        self.upload_pixels(KEY, w, h, false, &pixels)?;
+        let saved = (
+            self.current_texture_key,
+            self.clamp_mode,
+            self.clip_window,
+            self.y_sign,
+        );
+        self.set_texture(KEY);
+        self.clamp_mode = true;
+        self.clip_window = None;
+        self.scissor_dirty = true;
+        // Its first row is the top one, whatever the game's origin is.
+        self.y_sign = 1.0;
+        let combine = CombineParams {
+            color: [3, 7, 0, 1, 0], // SCALE_OTHER / ONE / TEXTURE
+            alpha: [3, 7, 0, 1, 0],
+            const_color: [0.0; 4],
+            alpha_it_lighting: 0,
+        };
+        // The longer side of a texture is 256 long in Glide.
+        let longer = w.max(h) as f32;
+        let tex = [w, h].map(|side| 256.0 * side as f32 / longer);
+        let result = self.draw_plain_quad(BlendConfig::default(), combine, tex);
+        let texture;
+        (texture, self.clamp_mode, self.clip_window, self.y_sign) = saved;
+        self.select_texture(texture);
+        self.scissor_dirty = true;
         result
     }
 
@@ -1219,6 +1370,16 @@ impl Backend {
     /// Unpack `lfb_buffer` (in the current write mode) into `lfb_staging` as the
     /// swapchain's BGRA8, ready for a buffer→image copy.
     fn pack_lfb_to_staging(&mut self, w: u32, h: u32) {
+        // SAFETY: `lfb_staging_mapped` maps at least w*h*4 bytes (sized in finish).
+        let dst = unsafe {
+            std::slice::from_raw_parts_mut(self.lfb_staging_mapped, (w * h * 4) as usize)
+        };
+        // Swapchain is B8G8R8A8_UNORM.
+        self.unpack_lfb(w, h, dst, |[r, g, b, a]| [b, g, r, a]);
+    }
+
+    /// Unpack `lfb_buffer` into `w` by `h` pixels of four bytes.
+    fn unpack_lfb(&self, w: u32, h: u32, dst: &mut [u8], order: impl Fn([u8; 4]) -> [u8; 4]) {
         let mode = self.lfb_write_mode;
         let bpp = if lfb_mode_is_32bit(mode) { 4 } else { 2 };
         // The game wrote the buffer at the lock dimensions (`lfb_dims`); read it
@@ -1226,20 +1387,13 @@ impl Backend {
         // clamping to whichever is smaller so neither side overruns.
         let (lw, lh) = self.lfb_dims;
         let src_stride = (lw.max(w) * bpp) as usize;
-        let pixels = (w * h) as usize;
-        // SAFETY: `lfb_staging_mapped` maps at least w*h*4 bytes (sized in finish).
-        let dst = unsafe { std::slice::from_raw_parts_mut(self.lfb_staging_mapped, pixels * 4) };
         let (cw, ch) = (w.min(lw.max(1)) as usize, h.min(lh.max(1)) as usize);
         for y in 0..ch {
             for x in 0..cw {
                 let si = y * src_stride + x * bpp as usize;
                 let di = (y * w as usize + x) * 4;
                 let (r, g, b, a) = decode_lfb_pixel(&self.lfb_buffer, si, mode);
-                // Swapchain is B8G8R8A8_UNORM.
-                dst[di] = b;
-                dst[di + 1] = g;
-                dst[di + 2] = r;
-                dst[di + 3] = a;
+                dst[di..di + 4].copy_from_slice(&order([r, g, b, a]));
             }
         }
     }
@@ -1256,6 +1410,7 @@ impl Backend {
                 self.pipeline_layout,
                 self.vert_module,
                 self.frag_module,
+                self.smoothing.samples,
                 key,
             )
         })?;
@@ -1317,8 +1472,13 @@ impl Backend {
             None => 1,
         };
         let pixels = magnified.as_deref().unwrap_or(rgba);
-        self.upload_pixels(addr, width * detail, height * detail, pixels)?;
+        // Text stays as sharp as it is.
+        let mipmaps = self.smoothing.mipmaps && magnified.is_none();
+        self.upload_pixels(addr, width * detail, height * detail, mipmaps, pixels)?;
+        let key = self.chroma.1;
+        let without_key = (mipmaps && !mipmaps::has_colour(rgba, key)).then_some(key);
         if let Some(texture) = self.textures.get_mut(&addr) {
+            texture.without_key = without_key;
             if texture.detail != detail {
                 texture.detail = detail;
                 if self.current_texture_key == Some(addr) {
@@ -1340,8 +1500,16 @@ impl Backend {
         addr: u64,
         width: u32,
         height: u32,
+        mipmaps: bool,
         rgba: &[u8],
     ) -> Result<(), Error> {
+        let (levels, pixels) = if mipmaps {
+            let levels = mipmaps::levels(width, height);
+            let pixels = profile_vk_call("make_mipmaps", || mipmaps::make(width, height, rgba));
+            (levels, Cow::Owned(pixels))
+        } else {
+            (1, Cow::Borrowed(rgba))
+        };
         // Re-upload of the same texture at the same size: overwrite the image
         // in place. Games re-download constantly (Unreal refreshes lightmaps
         // every frame), and making a new image + descriptors each time both
@@ -1361,6 +1529,7 @@ impl Backend {
         if let Some(existing) = self.textures.get(&addr) {
             if existing.width == width
                 && existing.height == height
+                && existing.levels == levels
                 && existing.used_frame != frame
                 && !upload_already_pending
             {
@@ -1377,7 +1546,8 @@ impl Backend {
                             image,
                             width,
                             height,
-                            rgba,
+                            levels,
+                            &pixels,
                             vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL,
                             Some(addr),
                         )?
@@ -1395,7 +1565,8 @@ impl Backend {
                             image,
                             width,
                             height,
-                            rgba,
+                            levels,
+                            &pixels,
                             vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL,
                         )?;
                     }
@@ -1414,13 +1585,13 @@ impl Backend {
                 self.physical,
                 self.command_pool,
                 self.queue,
-                self.sampler,
-                self.sampler_clamp,
+                self.samplers,
                 self.desc_pool,
                 self.desc_set_layout,
                 width,
                 height,
-                rgba,
+                levels,
+                &pixels,
                 frame,
                 deferred,
                 Some(addr),
@@ -1459,20 +1630,22 @@ impl Backend {
     }
 
     pub fn set_texture(&mut self, addr: u64) -> bool {
+        self.select_texture(Some(addr))
+    }
+
+    fn select_texture(&mut self, key: Option<u64>) -> bool {
         let frame = self.frame_num;
-        match self.textures.get_mut(&addr) {
+        match key.and_then(|key| self.textures.get_mut(&key)) {
             Some(t) => {
                 t.used_frame = frame;
-                self.current_texture_key = Some(addr);
-                self.current_desc = t.descriptor;
-                self.current_desc_clamp = t.descriptor_clamp;
+                self.current_texture_key = key;
+                self.current_desc = t.descriptors;
                 self.current_tex_size = [(t.width / t.detail) as f32, (t.height / t.detail) as f32];
                 true
             }
             None => {
                 self.current_texture_key = None;
-                self.current_desc = self.default_texture.descriptor;
-                self.current_desc_clamp = self.default_texture.descriptor_clamp;
+                self.current_desc = self.default_texture.descriptors;
                 self.current_tex_size = [1.0, 1.0];
                 false
             }
@@ -1593,11 +1766,9 @@ impl Backend {
         });
         let state = DrawState {
             pipeline,
-            descriptor: if self.clamp_mode {
-                self.current_desc_clamp
-            } else {
-                self.current_desc
-            },
+            descriptor: self
+                .current_desc
+                .get(push.chroma_enable == 0 || self.is_uncut(), self.clamp_mode),
             push,
         };
         let count = verts.len() as u32;
@@ -1625,6 +1796,14 @@ impl Backend {
         mark_texture_drawn(&mut self.textures, self.current_texture_key, self.frame_num);
         self.vertex_count += verts.len() as u32;
         Ok(())
+    }
+
+    /// Whether the chroma key cuts nothing out of the texture in use. Otherwise
+    /// smoothing would mix the key's colour into the edges, and leave a rim.
+    fn is_uncut(&self) -> bool {
+        self.current_texture_key
+            .and_then(|key| self.textures.get(&key))
+            .is_some_and(|texture| texture.without_key == Some(self.chroma.1))
     }
 
     /// Record the collected draws. Needed before anything else goes into the
@@ -1702,7 +1881,7 @@ impl Backend {
         // The pool is created with FREE_DESCRIPTOR_SET so these go back to it.
         let _ = self
             .device
-            .free_descriptor_sets(self.desc_pool, &[tex.descriptor, tex.descriptor_clamp]);
+            .free_descriptor_sets(self.desc_pool, &tex.descriptor_sets());
         self.device.destroy_image_view(tex.view, None);
         self.device.destroy_image(tex.image, None);
         self.device.free_memory(tex.memory, None);
@@ -1743,6 +1922,9 @@ impl Backend {
             self.device.destroy_image_view(old.color_view, None);
             self.device.destroy_image(old.color_image, None);
             self.device.free_memory(old.color_memory, None);
+            if let Some(target) = old.multisampled {
+                target.destroy(&self.device);
+            }
             for &semaphore in &old.render_finished {
                 self.device.destroy_semaphore(semaphore, None);
             }
@@ -1774,7 +1956,13 @@ impl Backend {
         let result = (|| -> Result<(), Error> {
             // SAFETY: fresh device/physical handles.
             let (di, dm, dv) = unsafe {
-                create_depth_buffer(&self.instance, &self.device, self.physical, sc.extent)?
+                create_depth_buffer(
+                    &self.instance,
+                    &self.device,
+                    self.physical,
+                    sc.extent,
+                    self.smoothing.samples,
+                )?
             };
             self.depth_image = di;
             self.depth_memory = dm;
@@ -1785,6 +1973,7 @@ impl Backend {
                 self.physical,
                 self.render_pass,
                 dv,
+                self.smoothing.samples,
                 &mut sc,
             )?;
 
@@ -1833,6 +2022,9 @@ impl Backend {
                 self.device.destroy_image_view(sc.color_view, None);
                 self.device.destroy_image(sc.color_image, None);
                 self.device.free_memory(sc.color_memory, None);
+                if let Some(target) = sc.multisampled {
+                    target.destroy(&self.device);
+                }
                 for &semaphore in &sc.render_finished {
                     self.device.destroy_semaphore(semaphore, None);
                 }
@@ -1922,6 +2114,10 @@ impl Backend {
         }
         // A swap with no draws still shows the clear color.
         self.ensure_frame()?;
+        if self.lfb_dirty && self.smoothing.multisampled() {
+            self.draw_lfb()?;
+            self.lfb_dirty = false;
+        }
         self.flush_batch();
         let index = self.current_image.take().expect("frame begun above");
         let sc = self.swapchain.as_ref().unwrap();
@@ -2298,6 +2494,11 @@ impl Backend {
                 .begin_command_buffer(self.command_buffer, &begin)?;
 
             if !sc.targets_initialized {
+                // The pass itself fills the picture that multisampling ends in.
+                let (drawn, layout) = match sc.multisampled {
+                    Some(target) => (target.image, vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL),
+                    None => (sc.color_image, vk::ImageLayout::TRANSFER_SRC_OPTIMAL),
+                };
                 let color_range = vk::ImageSubresourceRange {
                     aspect_mask: vk::ImageAspectFlags::COLOR,
                     base_mip_level: 0,
@@ -2320,7 +2521,7 @@ impl Backend {
                         .new_layout(vk::ImageLayout::TRANSFER_DST_OPTIMAL)
                         .src_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
                         .dst_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
-                        .image(sc.color_image)
+                        .image(drawn)
                         .subresource_range(color_range),
                     vk::ImageMemoryBarrier::default()
                         .src_access_mask(vk::AccessFlags::empty())
@@ -2343,7 +2544,7 @@ impl Backend {
                 );
                 self.device.cmd_clear_color_image(
                     self.command_buffer,
-                    sc.color_image,
+                    drawn,
                     vk::ImageLayout::TRANSFER_DST_OPTIMAL,
                     &vk::ClearColorValue {
                         float32: [0.0, 0.0, 0.0, 1.0],
@@ -2363,12 +2564,15 @@ impl Backend {
                 let barriers = [
                     vk::ImageMemoryBarrier::default()
                         .src_access_mask(vk::AccessFlags::TRANSFER_WRITE)
-                        .dst_access_mask(vk::AccessFlags::TRANSFER_READ)
+                        .dst_access_mask(
+                            vk::AccessFlags::COLOR_ATTACHMENT_READ
+                                | vk::AccessFlags::COLOR_ATTACHMENT_WRITE,
+                        )
                         .old_layout(vk::ImageLayout::TRANSFER_DST_OPTIMAL)
-                        .new_layout(vk::ImageLayout::TRANSFER_SRC_OPTIMAL)
+                        .new_layout(layout)
                         .src_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
                         .dst_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
-                        .image(sc.color_image)
+                        .image(drawn)
                         .subresource_range(color_range),
                     vk::ImageMemoryBarrier::default()
                         .src_access_mask(vk::AccessFlags::TRANSFER_WRITE)
@@ -2386,7 +2590,8 @@ impl Backend {
                 self.device.cmd_pipeline_barrier(
                     self.command_buffer,
                     vk::PipelineStageFlags::TRANSFER,
-                    vk::PipelineStageFlags::TRANSFER | vk::PipelineStageFlags::EARLY_FRAGMENT_TESTS,
+                    vk::PipelineStageFlags::COLOR_ATTACHMENT_OUTPUT
+                        | vk::PipelineStageFlags::EARLY_FRAGMENT_TESTS,
                     vk::DependencyFlags::empty(),
                     &[],
                     &[],
@@ -2472,6 +2677,9 @@ impl Drop for Backend {
                 self.device.destroy_image_view(sc.color_view, None);
                 self.device.destroy_image(sc.color_image, None);
                 self.device.free_memory(sc.color_memory, None);
+                if let Some(target) = sc.multisampled {
+                    target.destroy(&self.device);
+                }
                 for &semaphore in &sc.render_finished {
                     self.device.destroy_semaphore(semaphore, None);
                 }
@@ -2512,8 +2720,9 @@ impl Drop for Backend {
             self.device.destroy_descriptor_pool(self.desc_pool, None);
             self.device
                 .destroy_descriptor_set_layout(self.desc_set_layout, None);
-            self.device.destroy_sampler(self.sampler, None);
-            self.device.destroy_sampler(self.sampler_clamp, None);
+            for sampler in self.samplers.all() {
+                self.device.destroy_sampler(sampler, None);
+            }
             self.device.destroy_semaphore(self.image_available, None);
             self.device.destroy_fence(self.in_flight, None);
             self.device.destroy_command_pool(self.command_pool, None);
@@ -2669,47 +2878,77 @@ fn create_swapchain(
         color_image: vk::Image::null(),
         color_memory: vk::DeviceMemory::null(),
         color_view: vk::ImageView::null(),
+        multisampled: None,
         framebuffer: vk::Framebuffer::null(),
         targets_initialized: false,
     })
 }
 
-fn create_render_pass(device: &ash::Device, format: vk::Format) -> Result<vk::RenderPass, Error> {
+/// The pass keeps the last frame's colour and depth: games may draw on. When
+/// multisampling, a third attachment receives the finished picture.
+fn create_render_pass(
+    device: &ash::Device,
+    format: vk::Format,
+    samples: vk::SampleCountFlags,
+) -> Result<vk::RenderPass, Error> {
+    // Leave the picture ready for the copies after the pass.
+    let finished = vk::ImageLayout::TRANSFER_SRC_OPTIMAL;
+    let multisampled = samples != vk::SampleCountFlags::TYPE_1;
+    let drawn = if multisampled {
+        vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL
+    } else {
+        finished
+    };
     let color = vk::AttachmentDescription::default()
         .format(format)
-        .samples(vk::SampleCountFlags::TYPE_1)
+        .samples(samples)
         .load_op(vk::AttachmentLoadOp::LOAD)
         .store_op(vk::AttachmentStoreOp::STORE)
         .stencil_load_op(vk::AttachmentLoadOp::DONT_CARE)
         .stencil_store_op(vk::AttachmentStoreOp::DONT_CARE)
-        .initial_layout(vk::ImageLayout::TRANSFER_SRC_OPTIMAL)
-        // Leave the image ready for the center-pixel copy after the pass.
-        .final_layout(vk::ImageLayout::TRANSFER_SRC_OPTIMAL);
+        .initial_layout(drawn)
+        .final_layout(drawn);
     let depth = vk::AttachmentDescription::default()
         .format(DEPTH_FORMAT)
-        .samples(vk::SampleCountFlags::TYPE_1)
+        .samples(samples)
         .load_op(vk::AttachmentLoadOp::LOAD)
         .store_op(vk::AttachmentStoreOp::STORE)
         .stencil_load_op(vk::AttachmentLoadOp::DONT_CARE)
         .stencil_store_op(vk::AttachmentStoreOp::DONT_CARE)
         .initial_layout(vk::ImageLayout::DEPTH_STENCIL_ATTACHMENT_OPTIMAL)
         .final_layout(vk::ImageLayout::DEPTH_STENCIL_ATTACHMENT_OPTIMAL);
+    let resolved = vk::AttachmentDescription::default()
+        .format(format)
+        .samples(vk::SampleCountFlags::TYPE_1)
+        .load_op(vk::AttachmentLoadOp::DONT_CARE)
+        .store_op(vk::AttachmentStoreOp::STORE)
+        .stencil_load_op(vk::AttachmentLoadOp::DONT_CARE)
+        .stencil_store_op(vk::AttachmentStoreOp::DONT_CARE)
+        .initial_layout(vk::ImageLayout::UNDEFINED)
+        .final_layout(finished);
     let color_ref = vk::AttachmentReference::default()
         .attachment(0)
         .layout(vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL);
+    let resolve_refs = [vk::AttachmentReference::default()
+        .attachment(2)
+        .layout(vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL)];
     let depth_ref = vk::AttachmentReference::default()
         .attachment(1)
         .layout(vk::ImageLayout::DEPTH_STENCIL_ATTACHMENT_OPTIMAL);
     let color_refs = [color_ref];
-    let subpass = vk::SubpassDescription::default()
+    let mut subpass = vk::SubpassDescription::default()
         .pipeline_bind_point(vk::PipelineBindPoint::GRAPHICS)
         .color_attachments(&color_refs)
         .depth_stencil_attachment(&depth_ref);
+    if multisampled {
+        subpass = subpass.resolve_attachments(&resolve_refs);
+    }
     let dependency = vk::SubpassDependency::default()
         .src_subpass(vk::SUBPASS_EXTERNAL)
         .dst_subpass(0)
         .src_stage_mask(
             vk::PipelineStageFlags::TRANSFER
+                | vk::PipelineStageFlags::COLOR_ATTACHMENT_OUTPUT
                 | vk::PipelineStageFlags::EARLY_FRAGMENT_TESTS
                 | vk::PipelineStageFlags::LATE_FRAGMENT_TESTS,
         )
@@ -2721,6 +2960,7 @@ fn create_render_pass(device: &ash::Device, format: vk::Format) -> Result<vk::Re
         .src_access_mask(
             vk::AccessFlags::TRANSFER_READ
                 | vk::AccessFlags::TRANSFER_WRITE
+                | vk::AccessFlags::COLOR_ATTACHMENT_WRITE
                 | vk::AccessFlags::DEPTH_STENCIL_ATTACHMENT_WRITE,
         )
         .dst_access_mask(
@@ -2729,7 +2969,8 @@ fn create_render_pass(device: &ash::Device, format: vk::Format) -> Result<vk::Re
                 | vk::AccessFlags::DEPTH_STENCIL_ATTACHMENT_READ
                 | vk::AccessFlags::DEPTH_STENCIL_ATTACHMENT_WRITE,
         );
-    let attachments = [color, depth];
+    let attachments = [color, depth, resolved];
+    let attachments = &attachments[..if multisampled { 3 } else { 2 }];
     let subpasses = [subpass];
     let to_transfer = vk::SubpassDependency::default()
         .src_subpass(0)
@@ -2747,11 +2988,84 @@ fn create_render_pass(device: &ash::Device, format: vk::Format) -> Result<vk::Re
         .dst_access_mask(vk::AccessFlags::TRANSFER_READ);
     let dependencies = [dependency, to_transfer];
     let info = vk::RenderPassCreateInfo::default()
-        .attachments(&attachments)
+        .attachments(attachments)
         .subpasses(&subpasses)
         .dependencies(&dependencies);
     // SAFETY: all referenced arrays outlive the call.
     Ok(unsafe { device.create_render_pass(&info, None)? })
+}
+
+/// Create an image to draw into, with its own memory and view.
+unsafe fn create_color_target(
+    instance: &ash::Instance,
+    device: &ash::Device,
+    physical: vk::PhysicalDevice,
+    format: vk::Format,
+    extent: vk::Extent2D,
+    samples: vk::SampleCountFlags,
+) -> Result<Target, Error> {
+    let info = vk::ImageCreateInfo::default()
+        .image_type(vk::ImageType::TYPE_2D)
+        .format(format)
+        .extent(vk::Extent3D {
+            width: extent.width,
+            height: extent.height,
+            depth: 1,
+        })
+        .mip_levels(1)
+        .array_layers(1)
+        .samples(samples)
+        .tiling(vk::ImageTiling::OPTIMAL)
+        .usage(
+            vk::ImageUsageFlags::COLOR_ATTACHMENT
+                | vk::ImageUsageFlags::TRANSFER_SRC
+                | vk::ImageUsageFlags::TRANSFER_DST,
+        )
+        .sharing_mode(vk::SharingMode::EXCLUSIVE)
+        .initial_layout(vk::ImageLayout::UNDEFINED);
+    let image = device.create_image(&info, None)?;
+    let mut memory = vk::DeviceMemory::null();
+    let result: Result<vk::ImageView, Error> = (|| {
+        let req = device.get_image_memory_requirements(image);
+        let memory_type = find_memory_type(
+            instance,
+            physical,
+            req.memory_type_bits,
+            vk::MemoryPropertyFlags::DEVICE_LOCAL,
+        )?;
+        memory = device.allocate_memory(
+            &vk::MemoryAllocateInfo::default()
+                .allocation_size(req.size)
+                .memory_type_index(memory_type),
+            None,
+        )?;
+        device.bind_image_memory(image, memory, 0)?;
+        let view_info = vk::ImageViewCreateInfo::default()
+            .image(image)
+            .view_type(vk::ImageViewType::TYPE_2D)
+            .format(format)
+            .subresource_range(vk::ImageSubresourceRange {
+                aspect_mask: vk::ImageAspectFlags::COLOR,
+                base_mip_level: 0,
+                level_count: 1,
+                base_array_layer: 0,
+                layer_count: 1,
+            });
+        Ok(device.create_image_view(&view_info, None)?)
+    })();
+    match result {
+        Ok(view) => Ok(Target {
+            image,
+            memory,
+            view,
+        }),
+        Err(error) => {
+            device.destroy_image(image, None);
+            // Freeing no memory is allowed.
+            device.free_memory(memory, None);
+            Err(error)
+        }
+    }
 }
 
 fn create_framebuffers(
@@ -2760,86 +3074,56 @@ fn create_framebuffers(
     physical: vk::PhysicalDevice,
     render_pass: vk::RenderPass,
     depth_view: vk::ImageView,
+    samples: vk::SampleCountFlags,
     sc: &mut Swapchain,
 ) -> Result<(), Error> {
-    unsafe {
-        let info = vk::ImageCreateInfo::default()
-            .image_type(vk::ImageType::TYPE_2D)
-            .format(sc.format)
-            .extent(vk::Extent3D {
-                width: sc.extent.width,
-                height: sc.extent.height,
-                depth: 1,
-            })
-            .mip_levels(1)
-            .array_layers(1)
-            .samples(vk::SampleCountFlags::TYPE_1)
-            .tiling(vk::ImageTiling::OPTIMAL)
-            .usage(
-                vk::ImageUsageFlags::COLOR_ATTACHMENT
-                    | vk::ImageUsageFlags::TRANSFER_SRC
-                    | vk::ImageUsageFlags::TRANSFER_DST,
-            )
-            .sharing_mode(vk::SharingMode::EXCLUSIVE)
-            .initial_layout(vk::ImageLayout::UNDEFINED);
-        let image = device.create_image(&info, None)?;
-        let mut memory = vk::DeviceMemory::null();
-        let mut view = vk::ImageView::null();
-        let result: Result<vk::Framebuffer, Error> = (|| {
-            let req = device.get_image_memory_requirements(image);
-            let memory_type = find_memory_type(
-                instance,
-                physical,
-                req.memory_type_bits,
-                vk::MemoryPropertyFlags::DEVICE_LOCAL,
-            )?;
-            memory = device.allocate_memory(
-                &vk::MemoryAllocateInfo::default()
-                    .allocation_size(req.size)
-                    .memory_type_index(memory_type),
-                None,
-            )?;
-            device.bind_image_memory(image, memory, 0)?;
-            let view_info = vk::ImageViewCreateInfo::default()
-                .image(image)
-                .view_type(vk::ImageViewType::TYPE_2D)
-                .format(sc.format)
-                .subresource_range(vk::ImageSubresourceRange {
-                    aspect_mask: vk::ImageAspectFlags::COLOR,
-                    base_mip_level: 0,
-                    level_count: 1,
-                    base_array_layer: 0,
-                    layer_count: 1,
-                });
-            view = device.create_image_view(&view_info, None)?;
-            let attachments = [view, depth_view];
-            let fb_info = vk::FramebufferCreateInfo::default()
-                .render_pass(render_pass)
-                .attachments(&attachments)
-                .width(sc.extent.width)
-                .height(sc.extent.height)
-                .layers(1);
-            Ok(device.create_framebuffer(&fb_info, None)?)
-        })();
-        let fb = match result {
-            Ok(fb) => fb,
+    let target = |samples| unsafe {
+        create_color_target(instance, device, physical, sc.format, sc.extent, samples)
+    };
+    let picture = target(vk::SampleCountFlags::TYPE_1)?;
+    let multisampled = if samples == vk::SampleCountFlags::TYPE_1 {
+        None
+    } else {
+        match target(samples) {
+            Ok(target) => Some(target),
             Err(error) => {
-                if view != vk::ImageView::null() {
-                    device.destroy_image_view(view, None);
-                }
-                device.destroy_image(image, None);
-                if memory != vk::DeviceMemory::null() {
-                    device.free_memory(memory, None);
-                }
+                // SAFETY: just created, and never used.
+                unsafe { picture.destroy(device) };
                 return Err(error);
             }
-        };
-        sc.color_image = image;
-        sc.color_memory = memory;
-        sc.color_view = view;
-        sc.framebuffer = fb;
+        }
+    };
+    let attachments = match multisampled {
+        Some(drawn) => vec![drawn.view, depth_view, picture.view],
+        None => vec![picture.view, depth_view],
+    };
+    let info = vk::FramebufferCreateInfo::default()
+        .render_pass(render_pass)
+        .attachments(&attachments)
+        .width(sc.extent.width)
+        .height(sc.extent.height)
+        .layers(1);
+    // SAFETY: the views match the attachments of the pass.
+    match unsafe { device.create_framebuffer(&info, None) } {
+        Ok(framebuffer) => {
+            sc.color_image = picture.image;
+            sc.color_memory = picture.memory;
+            sc.color_view = picture.view;
+            sc.multisampled = multisampled;
+            sc.framebuffer = framebuffer;
+            Ok(())
+        }
+        Err(error) => {
+            // SAFETY: just created, and never used.
+            unsafe {
+                picture.destroy(device);
+                if let Some(target) = multisampled {
+                    target.destroy(device);
+                }
+            }
+            Err(error.into())
+        }
     }
-    Ok(())
 }
 
 /// Create the shared depth buffer (image + memory + view) for `extent`.
@@ -2848,6 +3132,7 @@ unsafe fn create_depth_buffer(
     device: &ash::Device,
     physical: vk::PhysicalDevice,
     extent: vk::Extent2D,
+    samples: vk::SampleCountFlags,
 ) -> Result<(vk::Image, vk::DeviceMemory, vk::ImageView), Error> {
     let info = vk::ImageCreateInfo::default()
         .image_type(vk::ImageType::TYPE_2D)
@@ -2859,7 +3144,7 @@ unsafe fn create_depth_buffer(
         })
         .mip_levels(1)
         .array_layers(1)
-        .samples(vk::SampleCountFlags::TYPE_1)
+        .samples(samples)
         .tiling(vk::ImageTiling::OPTIMAL)
         .usage(vk::ImageUsageFlags::DEPTH_STENCIL_ATTACHMENT | vk::ImageUsageFlags::TRANSFER_DST)
         .sharing_mode(vk::SharingMode::EXCLUSIVE)
@@ -2942,12 +3227,14 @@ unsafe fn create_pipeline_layout(
 
 /// Build one pipeline for a given baked state ([`PipeKey`]), reusing the shared
 /// shader modules + layout. Called on cache miss.
+#[allow(clippy::too_many_arguments)]
 fn build_pipeline(
     device: &ash::Device,
     render_pass: vk::RenderPass,
     layout: vk::PipelineLayout,
     vert: vk::ShaderModule,
     frag: vk::ShaderModule,
+    samples: vk::SampleCountFlags,
     key: PipeKey,
 ) -> Result<vk::Pipeline, Error> {
     let entry = c"main";
@@ -3015,8 +3302,8 @@ fn build_pipeline(
         .cull_mode(vk::CullModeFlags::NONE)
         .front_face(vk::FrontFace::COUNTER_CLOCKWISE)
         .line_width(1.0);
-    let multisample = vk::PipelineMultisampleStateCreateInfo::default()
-        .rasterization_samples(vk::SampleCountFlags::TYPE_1);
+    let multisample =
+        vk::PipelineMultisampleStateCreateInfo::default().rasterization_samples(samples);
 
     let depth_stencil = vk::PipelineDepthStencilStateCreateInfo::default()
         .depth_test_enable(key.depth.test)
@@ -3326,18 +3613,32 @@ unsafe fn find_memory_type(
         .ok_or(Error::NoMemoryType)
 }
 
-unsafe fn create_sampler(
-    device: &ash::Device,
-    address_mode: vk::SamplerAddressMode,
-) -> Result<vk::Sampler, Error> {
-    let info = vk::SamplerCreateInfo::default()
-        .mag_filter(vk::Filter::LINEAR)
-        .min_filter(vk::Filter::LINEAR)
-        .address_mode_u(address_mode)
-        .address_mode_v(address_mode)
-        .address_mode_w(address_mode)
-        .mipmap_mode(vk::SamplerMipmapMode::LINEAR);
-    Ok(device.create_sampler(&info, None)?)
+/// Prefers the next larger mipmap by half a level, so that pictures shown a
+/// little smaller than they are, such as menus in a small window, stay sharp.
+const SHARPER: f32 = -0.5;
+
+unsafe fn create_samplers(device: &ash::Device) -> Result<Samplers, Error> {
+    let create = |address_mode, smooth: bool| {
+        let mut info = vk::SamplerCreateInfo::default()
+            .mag_filter(vk::Filter::LINEAR)
+            .min_filter(vk::Filter::LINEAR)
+            .address_mode_u(address_mode)
+            .address_mode_v(address_mode)
+            .address_mode_w(address_mode)
+            .mipmap_mode(vk::SamplerMipmapMode::LINEAR);
+        if smooth {
+            info = info.max_lod(vk::LOD_CLAMP_NONE).mip_lod_bias(SHARPER);
+        }
+        device.create_sampler(&info, None)
+    };
+    let (repeat, clamp) = (
+        vk::SamplerAddressMode::REPEAT,
+        vk::SamplerAddressMode::CLAMP_TO_EDGE,
+    );
+    Ok(Samplers {
+        plain: [create(repeat, false)?, create(clamp, false)?],
+        smooth: [create(repeat, true)?, create(clamp, true)?],
+    })
 }
 
 unsafe fn create_desc_set_layout(device: &ash::Device) -> Result<vk::DescriptorSetLayout, Error> {
@@ -3356,21 +3657,21 @@ unsafe fn create_desc_set_layout(device: &ash::Device) -> Result<vk::DescriptorS
 const MAX_TEXTURES: u32 = 4096;
 
 unsafe fn create_desc_pool(device: &ash::Device) -> Result<vk::DescriptorPool, Error> {
-    // Two descriptor sets per texture (REPEAT + CLAMP sampler variants).
+    // Up to four descriptor sets per texture, one for each sampler.
     let size = vk::DescriptorPoolSize::default()
         .ty(vk::DescriptorType::COMBINED_IMAGE_SAMPLER)
-        .descriptor_count(MAX_TEXTURES * 2);
+        .descriptor_count(MAX_TEXTURES * 4);
     let sizes = [size];
     let info = vk::DescriptorPoolCreateInfo::default()
         // Sets are freed with their texture; without this the pool runs dry
         // after a few thousand uploads and every later upload fails.
         .flags(vk::DescriptorPoolCreateFlags::FREE_DESCRIPTOR_SET)
-        .max_sets(MAX_TEXTURES * 2)
+        .max_sets(MAX_TEXTURES * 4)
         .pool_sizes(&sizes);
     Ok(device.create_descriptor_pool(&info, None)?)
 }
 
-/// Record a copy of `rgba` into `image`, leaving it in
+/// Record a copy of `rgba`, all levels one after the other, into `image`, leaving it in
 /// SHADER_READ_ONLY_OPTIMAL. `old_layout` is UNDEFINED for a fresh image or
 /// SHADER_READ_ONLY_OPTIMAL when overwriting one already in use.
 #[allow(clippy::too_many_arguments)]
@@ -3382,23 +3683,19 @@ unsafe fn record_image_upload(
     image: vk::Image,
     width: u32,
     height: u32,
+    levels: u32,
     rgba: &[u8],
     old_layout: vk::ImageLayout,
     addr: Option<u64>,
 ) -> Result<PendingUpload, Error> {
-    let extent = vk::Extent3D {
-        width,
-        height,
-        depth: 1,
-    };
     let range = vk::ImageSubresourceRange {
         aspect_mask: vk::ImageAspectFlags::COLOR,
         base_mip_level: 0,
-        level_count: 1,
+        level_count: levels,
         base_array_layer: 0,
         layer_count: 1,
     };
-    let staging_size = (width as u64) * (height as u64) * 4;
+    let staging_size = mipmaps::bytes(width, height, levels);
     let inline = use_command_update(staging_size, rgba.len()) && rgba.as_ptr().align_offset(4) == 0;
     let (staging, staging_mem) = if inline {
         profile_vk_call("staging_buffer_total", || {
@@ -3502,26 +3799,35 @@ unsafe fn record_image_upload(
             &[to_dst],
         )
     });
-    let region = vk::BufferImageCopy {
-        buffer_offset: 0,
-        buffer_row_length: 0,
-        buffer_image_height: 0,
-        image_subresource: vk::ImageSubresourceLayers {
-            aspect_mask: vk::ImageAspectFlags::COLOR,
-            mip_level: 0,
-            base_array_layer: 0,
-            layer_count: 1,
-        },
-        image_offset: vk::Offset3D { x: 0, y: 0, z: 0 },
-        image_extent: extent,
-    };
+    let regions: Vec<_> = (0..levels)
+        .map(|level| {
+            let (w, h) = mipmaps::size(width, height, level);
+            vk::BufferImageCopy {
+                buffer_offset: mipmaps::bytes(width, height, level),
+                buffer_row_length: 0,
+                buffer_image_height: 0,
+                image_subresource: vk::ImageSubresourceLayers {
+                    aspect_mask: vk::ImageAspectFlags::COLOR,
+                    mip_level: level,
+                    base_array_layer: 0,
+                    layer_count: 1,
+                },
+                image_offset: vk::Offset3D::default(),
+                image_extent: vk::Extent3D {
+                    width: w,
+                    height: h,
+                    depth: 1,
+                },
+            }
+        })
+        .collect();
     profile_vk_call("upload_copy_buffer_to_image", || {
         device.cmd_copy_buffer_to_image(
             cmd,
             staging,
             image,
             vk::ImageLayout::TRANSFER_DST_OPTIMAL,
-            &[region],
+            &regions,
         )
     });
     let to_read = vk::ImageMemoryBarrier::default()
@@ -3572,6 +3878,7 @@ unsafe fn upload_image_pixels_sync(
     image: vk::Image,
     width: u32,
     height: u32,
+    levels: u32,
     rgba: &[u8],
     old_layout: vk::ImageLayout,
 ) -> Result<(), Error> {
@@ -3583,6 +3890,7 @@ unsafe fn upload_image_pixels_sync(
         image,
         width,
         height,
+        levels,
         rgba,
         old_layout,
         None,
@@ -3633,12 +3941,12 @@ unsafe fn create_gpu_texture(
     physical: vk::PhysicalDevice,
     command_pool: vk::CommandPool,
     queue: vk::Queue,
-    sampler: vk::Sampler,
-    sampler_clamp: vk::Sampler,
+    samplers: Samplers,
     desc_pool: vk::DescriptorPool,
     desc_set_layout: vk::DescriptorSetLayout,
     width: u32,
     height: u32,
+    levels: u32,
     rgba: &[u8],
     used_frame: u32,
     defer_upload: bool,
@@ -3654,7 +3962,7 @@ unsafe fn create_gpu_texture(
         .image_type(vk::ImageType::TYPE_2D)
         .format(format)
         .extent(extent)
-        .mip_levels(1)
+        .mip_levels(levels)
         .array_layers(1)
         .samples(vk::SampleCountFlags::TYPE_1)
         .tiling(vk::ImageTiling::OPTIMAL)
@@ -3693,6 +4001,7 @@ unsafe fn create_gpu_texture(
                 image,
                 width,
                 height,
+                levels,
                 rgba,
                 vk::ImageLayout::UNDEFINED,
                 addr,
@@ -3708,6 +4017,7 @@ unsafe fn create_gpu_texture(
             image,
             width,
             height,
+            levels,
             rgba,
             vk::ImageLayout::UNDEFINED,
         )?;
@@ -3717,7 +4027,7 @@ unsafe fn create_gpu_texture(
     let range = vk::ImageSubresourceRange {
         aspect_mask: vk::ImageAspectFlags::COLOR,
         base_mip_level: 0,
-        level_count: 1,
+        level_count: levels,
         base_array_layer: 0,
         layer_count: 1,
     };
@@ -3732,18 +4042,21 @@ unsafe fn create_gpu_texture(
         device.create_image_view(&view_info, None)
     })?;
 
-    // One descriptor per sampler (REPEAT + CLAMP), so a draw can pick the
-    // address mode the game requested via grTexClampMode.
-    let layouts = [desc_set_layout, desc_set_layout];
+    // One descriptor per sampler, so a draw can pick the address mode the game
+    // requested via grTexClampMode.
+    let count = if levels > 1 { 4 } else { 2 };
     let sets = profile_vk_call("allocate_descriptor_sets", || {
         device.allocate_descriptor_sets(
             &vk::DescriptorSetAllocateInfo::default()
                 .descriptor_pool(desc_pool)
-                .set_layouts(&layouts),
+                .set_layouts(&[desc_set_layout; 4][..count]),
         )
     })?;
-    let (descriptor, descriptor_clamp) = (sets[0], sets[1]);
-    for (set, samp) in [(descriptor, sampler), (descriptor_clamp, sampler_clamp)] {
+    let descriptors = Descriptors {
+        plain: [sets[0], sets[1]],
+        smooth: [sets[count - 2], sets[count - 1]],
+    };
+    for (&set, samp) in sets.iter().zip(samplers.all()) {
         let image_info = vk::DescriptorImageInfo::default()
             .sampler(samp)
             .image_view(view)
@@ -3764,10 +4077,11 @@ unsafe fn create_gpu_texture(
             image,
             memory,
             view,
-            descriptor,
-            descriptor_clamp,
+            descriptors,
             width,
             height,
+            levels,
+            without_key: None,
             detail: 1,
             used_frame,
         },
@@ -3928,8 +4242,9 @@ mod tests {
             image: vk::Image::null(),
             memory: vk::DeviceMemory::null(),
             view: vk::ImageView::null(),
-            descriptor: vk::DescriptorSet::null(),
-            descriptor_clamp: vk::DescriptorSet::null(),
+            descriptors: Descriptors::default(),
+            levels: 1,
+            without_key: None,
             width: 16,
             height: 16,
             detail: 1,
